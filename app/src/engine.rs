@@ -687,6 +687,19 @@ impl Rule {
     }
 }
 
+/// Numérote les priorités dossier par dossier, dans l'ordre du tableau `rules` : la première règle
+/// d'un dossier reçoit 0, la suivante 1, etc. Une règle qui vise plusieurs dossiers compte dans le
+/// groupe de son premier dossier de `folder_ids` (même convention que l'écran Règles).
+pub fn normalize_rule_priorities(rules: &mut [Rule]) {
+    let mut next: std::collections::HashMap<u64, i64> = std::collections::HashMap::new();
+    for rule in rules {
+        let Some(&folder_id) = rule.folder_ids.first() else { continue };
+        let priority = next.entry(folder_id).or_insert(0);
+        rule.priority = *priority;
+        *priority += 1;
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Folder {
     pub id: u64,
@@ -1743,6 +1756,60 @@ mod tests {
         let out = runner.run(&folders, &[rule], SystemTime::now());
         assert_eq!(out.matched, 2, "un fichier par dossier ciblé");
         assert_eq!(fs::read_dir(&dest).unwrap().count(), 2);
+    }
+
+    /// Règle « extension = .png » → copier vers `dest`.
+    fn png_copy_rule(id: u64, folder_ids: Vec<u64>, priority: i64, dest: &Path) -> Rule {
+        let mut action = Action::new(ActionKind::Copy);
+        action.params.insert("destination".into(), dest.to_string_lossy().into_owned());
+        action.params.insert(ON_CONFLICT_PARAM_KEY.into(), CONFLICT_NUMBER.into());
+        Rule {
+            id,
+            folder_ids,
+            name: format!("règle {id}"),
+            enabled: true,
+            match_all: true,
+            recursion_depth: 0,
+            priority,
+            conditions: vec![Condition { field: Field::Extension, op: Op::Equals, value: ".png".into() }],
+            actions: vec![action],
+        }
+    }
+
+    #[test]
+    fn ordre_priorite() {
+        let base = std::env::temp_dir().join(format!("organizemyfiles-ordre-priorite-{}", std::process::id()));
+        let (watched, first, second) = (base.join("in"), base.join("premiere"), base.join("seconde"));
+        for d in [&watched, &first, &second] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(watched.join("photo.png"), b"x").unwrap();
+        // Ordre du tableau voulu : la règle 2 avant la règle 1, toutes deux à 0 comme dans un état 0.3.1.
+        let mut rules = vec![png_copy_rule(2, vec![1], 0, &first), png_copy_rule(1, vec![1], 0, &second)];
+        normalize_rule_priorities(&mut rules);
+        assert_eq!(rules.iter().map(|r| r.priority).collect::<Vec<_>>(), vec![0, 1]);
+
+        let folders = vec![Folder { id: 1, path: watched.clone(), enabled: true, priority: 0 }];
+        let mut runner =
+            Runner { monthly_used: 0, batch_id: 1, dry_run: false, commands: Box::new(crate::system::SystemCommands), only_paths: None };
+        let out = runner.run(&folders, &rules, SystemTime::now());
+        assert_eq!(out.matched, 1);
+        assert!(first.join("photo.png").exists(), "la première règle du tableau doit gagner");
+        assert!(!second.join("photo.png").exists(), "la seconde règle ne doit pas s'appliquer");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn regle_multi_dossiers_compte_dans_son_premier_dossier() {
+        let mut rules = vec![
+            png_copy_rule(1, vec![2], 7, Path::new("/tmp/a")),
+            png_copy_rule(2, vec![2, 1], 7, Path::new("/tmp/b")),
+            png_copy_rule(3, vec![1], 7, Path::new("/tmp/c")),
+        ];
+        normalize_rule_priorities(&mut rules);
+        assert_eq!(rules[0].priority, 0);
+        assert_eq!(rules[1].priority, 1, "la règle multi-dossiers suit son premier dossier");
+        assert_eq!(rules[2].priority, 0, "elle ne prend pas de place dans le second dossier");
     }
 
     #[test]
