@@ -2388,8 +2388,9 @@ const MENU_ITEM_GAP: f32 = 2.0;
 /// Écart visible entre deux items : espacement vertical du thème (6 px dans `apply_theme`)
 /// plus `MENU_ITEM_GAP`.
 const MENU_ITEM_ECART: f32 = 6.0 + MENU_ITEM_GAP;
-/// Écart entre le logo et le titre « MENU » : deux fois l'écart entre deux items.
-const MENU_ECART_LOGO: f32 = 2.0 * MENU_ITEM_ECART;
+/// Écart entre le logo et le titre « MENU » : quatre fois l'écart entre deux items (32 px), pour
+/// séparer nettement l'identité de la navigation.
+const MENU_ECART_LOGO: f32 = 4.0 * MENU_ITEM_ECART;
 /// Hauteur de la ligne du titre « MENU » (petites capitales de 13,5 px).
 const MENU_TITRE_H: f32 = 17.0;
 /// Bande d'en-tête de la barre latérale : marge, logo, écart, titre « MENU », puis le premier
@@ -5223,7 +5224,8 @@ mod tests {
             // « MENU » est revenu entre le logo et le premier item.
             assert!(logo.bottom() <= titre.top(), "le titre « MENU » est sous le logo");
             let ecart = titre.top() - logo.bottom();
-            assert!((ecart - 2.0 * MENU_ITEM_ECART).abs() < 0.01, "écart logo → « MENU » : {ecart} px");
+            // Respiration entre l'identité et la navigation : environ 32 px.
+            assert!((ecart - 32.0).abs() < 1.0, "écart logo → « MENU » : {ecart} px");
             let premier = colonne.top() + MENU_BAND_H;
             assert!(titre.bottom() <= premier, "le titre « MENU » tient dans la bande d'en-tête");
             // L'écart sous le titre vaut celui entre deux items : la liste reste lisible.
