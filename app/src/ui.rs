@@ -203,8 +203,8 @@ const SEARCH_HINT_MIN_W: f32 = 240.0;
 
 /// Largeur réelle du groupe de droite de la barre du haut (pastille, boutons, et en grande fenêtre cloche et
 /// réglages), écarts compris, plus une petite marge. La recherche prend le reste : jamais de chevauchement.
-fn top_bar_right_width(run_w: f32, preview_w: f32, wide: bool, gap: f32) -> f32 {
-    let mut widths = vec![STATUS_PILL_W, preview_w, run_w];
+fn top_bar_right_width(preview_w: f32, wide: bool, gap: f32) -> f32 {
+    let mut widths = vec![STATUS_PILL_W, preview_w];
     if wide {
         widths.extend([ICON_BUTTON_W, ICON_BUTTON_W]);
     }
@@ -260,12 +260,42 @@ impl IntroState {
 const INTRO_ICON_PNG: &[u8] = include_bytes!("../../assets/icons/intro-600.png");
 /// Taille du mot « Bienvenue » par rapport à sa taille d'origine (réduit de moitié à la demande d'Andy).
 const WORD_SCALE: f32 = 0.5;
-/// Largeurs d'affichage du logotype (points) : barre latérale, écran de bienvenue, « À propos ».
-const WORDMARK_SIDEBAR_W: f32 = 128.0;
+/// Largeurs d'affichage du logotype (points) : écran de bienvenue et « À propos ».
 const WORDMARK_INTRO_W: f32 = 170.0;
 const WORDMARK_ABOUT_W: f32 = 150.0;
 /// Logotype « OrganizeMyFiles » (texte blanc, dégradé sur « O » et « My »), fourni par Andy (2216 px), réduit à l'affichage par `fitted_texture`.
 const WORDMARK_PNG: &[u8] = include_bytes!("../../assets/logo/wordmark-white.png");
+
+/// Messages envoyés par le fil du lot de fond à l'interface.
+pub(crate) enum LotMsg {
+    /// Dossiers actifs déjà traités sur le total, après chaque dossier.
+    Avancement { faits: usize, total: usize },
+    /// Lot terminé : tout l'état à appliquer, sur le fil principal.
+    Fini(LotResultat),
+}
+
+/// Résultat complet d'un lot de fond, appliqué par l'interface à sa réception.
+pub(crate) struct LotResultat {
+    pub matched: usize,
+    pub scanned: usize,
+    pub history: Vec<HistoryEntry>,
+    pub monthly_used: u32,
+    pub dry_run: bool,
+}
+
+/// Combien de temps le résultat du lot reste affiché sur le bouton avant le retour au repos.
+const RESULTAT_LOT_SECS: f64 = 2.0;
+
+/// Lot de fond en cours ; reste en place le temps d'afficher son résultat.
+struct LotEnCours {
+    rx: std::sync::mpsc::Receiver<LotMsg>,
+    faits: usize,
+    total: usize,
+    /// Nombre de messages d'avancement reçus (l'anneau bouge donc avant le résultat).
+    avancements: usize,
+    /// Instant egui et libellé du résultat, une fois le lot fini.
+    resultat: Option<(f64, String)>,
+}
 
 pub struct App {
     tab: Tab,
@@ -299,6 +329,8 @@ pub struct App {
     check_updates: bool,
     update: update::State,
     update_rx: Option<std::sync::mpsc::Receiver<update::Msg>>,
+    /// Lot de fond lancé par le bouton « Organiser maintenant » : avancement et résultat à afficher.
+    lot: Option<LotEnCours>,
     /// Version que l'utilisateur a repoussée (« Plus tard ») : le bandeau ne la remontre pas avant le prochain lancement.
     update_dismissed: Option<String>,
     next_update_check: f64,
@@ -437,6 +469,7 @@ impl App {
             check_updates: true,
             update: update::State::Idle,
             update_rx: None,
+            lot: None,
             update_dismissed: None,
             next_update_check: 0.0,
             welcome_seen: false,
@@ -693,6 +726,105 @@ impl App {
         purge_history(&mut self.history, self.retention_days, SystemTime::now());
         let (text, kind) = toast::batch_toast(if dry_run { "Aperçu : " } else { "" }, "", outcome.matched, failed);
         self.show_toast(text, kind);
+    }
+
+    /// Rangement lancé par le bouton flottant : le travail part dans un fil de fond, et tout l'état
+    /// de l'application n'est modifié qu'à la réception du résultat (`recevoir_lot`), sur le fil
+    /// principal. Un clic pendant un lot en cours est ignoré : un seul lot à la fois.
+    fn run_batch_async(&mut self) {
+        if self.lot.is_some() {
+            return;
+        }
+        if self.folders.is_empty() {
+            self.toast_error("Ajoutez d'abord un dossier");
+            return;
+        }
+        let total = self.folders.iter().filter(|f| f.enabled).count();
+        let rx = lancer_lot_de_fond(self.folders.clone(), self.rules.clone(), self.monthly_used, self.next_batch, false);
+        self.lot = Some(LotEnCours { rx, faits: 0, total, avancements: 0, resultat: None });
+    }
+
+    /// Reçoit l'avancement du lot de fond et, à la fin, applique son résultat sur le fil principal.
+    /// `now` est l'horloge egui (secondes) : le résultat reste affiché `RESULTAT_LOT_SECS`.
+    fn recevoir_lot(&mut self, now: f64) {
+        let Some(mut lot) = self.lot.take() else { return };
+        let mut fini = None;
+        let mut coupe = false;
+        loop {
+            match lot.rx.try_recv() {
+                Ok(LotMsg::Avancement { faits, total }) => {
+                    lot.faits = faits;
+                    lot.total = total;
+                    lot.avancements += 1;
+                }
+                Ok(LotMsg::Fini(resultat)) => {
+                    fini = Some(resultat);
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    coupe = true;
+                    break;
+                }
+            }
+        }
+        match fini {
+            Some(resultat) => {
+                let libelle = self.appliquer_lot(resultat);
+                lot.faits = lot.total;
+                lot.resultat = Some((now, libelle));
+                self.lot = Some(lot);
+            }
+            // Fil arrêté sans résultat : on ne laisse pas le bouton bloqué sur « Organisation… ».
+            None if coupe => self.toast_error("L'organisation s'est arrêtée avant la fin"),
+            None => {
+                let termine = lot.resultat.as_ref().is_some_and(|(t, _)| now - t >= RESULTAT_LOT_SECS);
+                if !termine {
+                    self.lot = Some(lot);
+                }
+            }
+        }
+    }
+
+    /// Applique un lot terminé comme le faisait `run_batch` : historique, compteurs, `next_batch`,
+    /// `monthly_used`, surveillance, journal, notification et message de bilan.
+    /// Renvoie le libellé de résultat à afficher sur le bouton.
+    fn appliquer_lot(&mut self, resultat: LotResultat) -> String {
+        self.next_batch += 1;
+        if !resultat.dry_run {
+            self.monthly_used = resultat.monthly_used;
+            self.ignore_in_watcher(&resultat.history);
+        }
+        let actions = resultat.history.len();
+        let matched = resultat.matched;
+        self.last_run = Some((matched, actions, resultat.scanned));
+        self.last_run_dry = resultat.dry_run;
+        if !resultat.dry_run && self.notify {
+            if let Some(text) = alerts::summary(&resultat.history) {
+                alerts::notify(text);
+            }
+        }
+        let failed = resultat.history.iter().filter(|e| matches!(e.status, Status::Failed | Status::BlockedByConflict)).count();
+        crate::journal::info(format!(
+            "{}lot {} : {} scannés, {} retenus, {} actions, {} échecs",
+            if resultat.dry_run { "aperçu " } else { "" },
+            self.next_batch - 1,
+            resultat.scanned,
+            matched,
+            actions,
+            failed
+        ));
+        for entry in resultat.history.iter().filter(|e| matches!(e.status, Status::Failed | Status::BlockedByConflict)) {
+            let name = entry.original_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            crate::journal::warn(format!("règle « {} » : {} sur {} — {}", entry.rule_name, entry.status.label(), name, entry.message));
+        }
+        for e in resultat.history {
+            self.history.push(e);
+        }
+        purge_history(&mut self.history, self.retention_days, SystemTime::now());
+        let (text, kind) = toast::batch_toast("", "", matched, failed);
+        self.show_toast(text, kind);
+        libelle_resultat(matched, failed)
     }
 
     /// Annule une entrée de l'historique et prévient la surveillance de ne pas la retraiter.
@@ -2107,6 +2239,27 @@ fn drop_target(ui: &egui::Ui, resp: &egui::Response, list: u8, idx: usize) -> Op
     resp.dnd_release_payload::<DragRow>().map(|p| (p.idx, insert))
 }
 
+/// Position d'insertion horizontale : avant la brique à gauche de son centre, après à droite.
+fn horizontal_insert(ptr_x: f32, rect: Rect, idx: usize) -> (usize, f32) {
+    if ptr_x < rect.center().x {
+        (idx, rect.left() - 3.0)
+    } else {
+        (idx + 1, rect.right() + 3.0)
+    }
+}
+
+/// Indicateur de dépôt horizontal (rangée d'onglets) : renvoie (source, position d'insertion).
+fn drop_target_h(ui: &egui::Ui, resp: &egui::Response, list: u8, idx: usize) -> Option<(usize, usize)> {
+    let ptr = ui.input(|i| i.pointer.interact_pos())?;
+    let payload = resp.dnd_hover_payload::<DragRow>()?;
+    if payload.list != list {
+        return None;
+    }
+    let (insert, x) = horizontal_insert(ptr.x, resp.rect, idx);
+    ui.painter().vline(x, resp.rect.y_range(), Stroke::new(2.0f32, SKY));
+    resp.dnd_release_payload::<DragRow>().map(|p| (p.idx, insert))
+}
+
 fn reorder<T>(v: &mut Vec<T>, from: usize, insert: usize) {
     if from >= v.len() {
         return;
@@ -2177,6 +2330,25 @@ fn rule_tab(ui: &mut egui::Ui, label: &str, active: bool, enabled: bool, accent:
     resp
 }
 
+/// Flèche de déplacement (rangée d'onglets) ; grisée quand le déplacement est impossible.
+fn arrow_button(ui: &mut egui::Ui, glyph: &str, tip: &str, enabled: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::click());
+    let hot = resp.hovered() && enabled;
+    if hot {
+        ui.painter().rect_filled(rect, Rounding::same(7.0), glass(24));
+    }
+    let col = if !enabled {
+        with_alpha(text_dim(), 90)
+    } else if hot {
+        text_primary()
+    } else {
+        text_dim()
+    };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::new(15.0, semibold()), col);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tip));
+    enabled && resp.on_hover_text(tip).clicked()
+}
+
 fn section_title(ui: &mut egui::Ui, icon: Icon, title: &str) {
     let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
     draw_icon(&ui.painter().clone(), r.center(), icon, SKY, 18.0);
@@ -2202,6 +2374,481 @@ fn hero_state(folders: usize, active_rules: usize, last_run_was_real: bool) -> H
     } else {
         HeroState::Ready
     }
+}
+
+/// Largeur de la barre latérale.
+const SIDEBAR_W: f32 = 256.0;
+/// Hauteur de la barre du haut : la barre latérale commence dessous.
+const TOPBAR_H: f32 = 56.0;
+/// Marge au-dessus du logo, dans la bande d'en-tête de la barre latérale.
+const MENU_MARGE_HAUT: f32 = 4.0;
+/// Hauteur d'un item de menu, et espace entre deux items.
+const MENU_ITEM_H: f32 = 40.0;
+const MENU_ITEM_GAP: f32 = 2.0;
+/// Écart visible entre deux items : espacement vertical du thème (6 px dans `apply_theme`)
+/// plus `MENU_ITEM_GAP`.
+const MENU_ITEM_ECART: f32 = 6.0 + MENU_ITEM_GAP;
+/// Écart entre le logo et le titre « MENU » : deux fois l'écart entre deux items.
+const MENU_ECART_LOGO: f32 = 2.0 * MENU_ITEM_ECART;
+/// Hauteur de la ligne du titre « MENU » (petites capitales de 13,5 px).
+const MENU_TITRE_H: f32 = 17.0;
+/// Bande d'en-tête de la barre latérale : marge, logo, écart, titre « MENU », puis le premier
+/// item. Le haut du contenu reprend la même valeur : « Aperçu » reste aligné sur la carte.
+const MENU_BAND_H: f32 = MENU_MARGE_HAUT + LOGO_MENU_H + MENU_ECART_LOGO + MENU_TITRE_H + MENU_ITEM_ECART;
+/// Taille des icônes du menu : le logo s'aligne sur leur colonne.
+const MENU_ICONE_TAILLE: f32 = 17.0;
+/// Hauteur du logo dans la bande d'en-tête de la barre latérale.
+const LOGO_MENU_H: f32 = 22.0;
+/// Rapport largeur/hauteur du logotype embarqué (2216 × 322 px).
+const WORDMARK_RATIO: f32 = 2216.0 / 322.0;
+/// Pied de la barre latérale : bloc « APPLICATION » et marge sous le bloc.
+const SIDEBAR_FOOTER_H: f32 = 64.0;
+const SIDEBAR_FOOTER_BOTTOM: f32 = 16.0;
+/// Bouton « Organiser maintenant » de la carte d'aperçu (direction v2) : disque de 108 px de
+/// diamètre, centre à 100 px du bord droit et 107 px du haut de la carte.
+const BOUTON_D: f32 = 108.0;
+const BOUTON_CENTRE_DROITE: f32 = 100.0;
+const BOUTON_CENTRE_HAUT: f32 = 107.0;
+/// Anneau « Dernier lot » : centre à 241 px du bord droit, soit 32 px d'écart avec le bouton.
+const ANNEAU_CENTRE_DROITE: f32 = 241.0;
+
+/// Ce que le bouton affiche en plus de son état de repos : avancement, puis résultat.
+#[derive(Clone, Copy, Default)]
+struct BoutonAffichage<'a> {
+    /// Part des dossiers déjà traités (0 à 1) ; pas d'anneau si `None`.
+    part: Option<f32>,
+    /// Libellé de résultat affiché sur deux lignes pendant deux secondes après un lot.
+    resultat: Option<&'a str>,
+}
+
+/// Déformation du bouton : échelle, enfoncement et gain de halo (valeurs au repos = 0).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BoutonMouvement {
+    echelle: f32,
+    enfonce: f32,
+    halo: f32,
+}
+
+impl BoutonMouvement {
+    /// Somme des écarts au repos : 0 = aucun mouvement.
+    #[cfg(test)]
+    fn mouvement(&self) -> f32 {
+        (self.echelle - 1.0).abs() + self.enfonce.abs() + self.halo.abs()
+    }
+}
+
+/// Mouvement du bouton selon le survol (0 à 1) et l'appui. Animations coupées ou application en
+/// veille : aucun mouvement, le bouton reste rigoureusement au repos.
+fn bouton_mouvement(anime: bool, veille: bool, survol: f32, appui: bool) -> BoutonMouvement {
+    if !anime || veille {
+        return BoutonMouvement { echelle: 1.0, enfonce: 0.0, halo: 0.0 };
+    }
+    let survol = survol.clamp(0.0, 1.0);
+    BoutonMouvement {
+        echelle: if appui { 0.97 } else { 1.0 + 0.03 * survol },
+        enfonce: if appui { 1.0 } else { 0.0 },
+        halo: if appui { -0.08 } else { 0.10 * survol },
+    }
+}
+
+/// Part de l'anneau : dossiers traités sur dossiers actifs (0 si aucun dossier).
+fn part_anneau(faits: usize, total: usize) -> f32 {
+    if total == 0 {
+        0.0
+    } else {
+        (faits as f32 / total as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// Arc de progression blanc posé sur la piste intérieure du disque, bouts arrondis.
+fn arc_progression(painter: &egui::Painter, centre: Pos2, rayon: f32, part: f32, couleur: Color32, epaisseur: f32) {
+    let part = part.clamp(0.0, 1.0);
+    if part <= 0.0 {
+        return;
+    }
+    let steps = ((part * 72.0).ceil() as usize).max(2);
+    let pts: Vec<Pos2> = (0..=steps)
+        .map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * part * (i as f32 / steps as f32);
+            centre + Vec2::angled(a) * rayon
+        })
+        .collect();
+    let bout = epaisseur / 2.0;
+    painter.circle_filled(pts[0], bout, couleur);
+    painter.circle_filled(pts[pts.len() - 1], bout, couleur);
+    painter.add(egui::Shape::line(pts, Stroke::new(epaisseur, couleur)));
+}
+
+/// Mélange linéaire de deux couleurs, `k` de 0 (a) à 1 (b).
+fn melange(a: Color32, b: Color32, k: f32) -> Color32 {
+    let k = k.clamp(0.0, 1.0);
+    let canal = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * k).round() as u8;
+    Color32::from_rgb(canal(a.r(), b.r()), canal(a.g(), b.g()), canal(a.b(), b.b()))
+}
+
+/// Angle de la tête du faisceau (radians) à `temps` secondes : 60°/s, horaire, départ à midi.
+/// `None` quand les animations sont coupées : le faisceau est supprimé, pas figé. Le modulo se fait
+/// en f64 avant le passage en f32, sinon la rotation saccade après plusieurs jours d'ouverture.
+fn angle_faisceau(temps: f64, anime: bool) -> Option<f32> {
+    if !anime {
+        return None;
+    }
+    let degres = (temps * 60.0).rem_euclid(360.0);
+    Some(-std::f32::consts::FRAC_PI_2 + (degres * std::f64::consts::PI / 180.0) as f32)
+}
+
+/// Faisceau lumineux du disque (direction v2) : une bande de 5 rangées, de R + 0,5 à R − 6, sur
+/// 116° ; tête claire, queue qui refroidit vers l'accent et s'éteint sur 110°.
+fn faisceau(painter: &egui::Painter, centre: Pos2, rayon: f32, accent: Color32, tete: f32, opacite: f32) {
+    if opacite <= 0.001 {
+        return;
+    }
+    const COLONNES: usize = 59;
+    const RAYONS: [f32; 5] = [0.5, -0.5, -1.5, -3.0, -6.0];
+    const PROFIL: [f32; 5] = [0.0, 1.0, 1.0, 0.4, 0.0];
+    let mut mesh = egui::epaint::Mesh::default();
+    for c in 0..COLONNES {
+        // θ = angle derrière la tête, de −6° (fondu devant) à 110° (fin de la queue).
+        let theta = -6.0 + 2.0 * c as f32;
+        let le_long = if theta < 0.0 {
+            (theta + 6.0) / 6.0
+        } else {
+            let q = 1.0 - theta / 110.0;
+            q * q
+        };
+        let blanc = if theta <= 0.0 { 0.5 } else { (0.5 * (1.0 - theta / 45.0)).max(0.0) };
+        let teinte = melange(accent, Color32::WHITE, blanc);
+        let angle = tete - theta.to_radians();
+        for (r, profil) in RAYONS.iter().zip(PROFIL.iter()) {
+            let alpha = (profil * le_long * opacite * 255.0).round().clamp(0.0, 255.0) as u8;
+            mesh.colored_vertex(
+                centre + Vec2::angled(angle) * (rayon + r),
+                Color32::from_rgba_unmultiplied(teinte.r(), teinte.g(), teinte.b(), alpha),
+            );
+        }
+    }
+    for c in 0..COLONNES - 1 {
+        for r in 0..4u32 {
+            let i = (c * 5) as u32 + r;
+            mesh.add_triangle(i, i + 5, i + 1);
+            mesh.add_triangle(i + 1, i + 5, i + 6);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Reflet du disque : ellipse blanche 16 % qui s'éteint vers son bord, dans le haut du disque.
+fn reflet(painter: &egui::Painter, centre: Pos2, rayon: f32) {
+    const SEGMENTS: usize = 48;
+    let (rx, ry) = (rayon * 0.62, rayon * 0.34);
+    let c = centre - Vec2::new(0.0, rayon * 0.62);
+    let mut mesh = egui::epaint::Mesh::default();
+    mesh.colored_vertex(c, Color32::from_white_alpha(41));
+    for i in 0..=SEGMENTS {
+        let a = std::f32::consts::TAU * i as f32 / SEGMENTS as f32;
+        mesh.colored_vertex(c + Vec2::new(rx * a.cos(), ry * a.sin()), Color32::TRANSPARENT);
+    }
+    for i in 1..=SEGMENTS as u32 {
+        mesh.add_triangle(0, i, i + 1);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Filet de lumière sur le bord haut du disque : `alpha` au sommet, effacé vers les côtés.
+fn lumiere_haute(painter: &egui::Painter, centre: Pos2, rayon: f32, alpha: f32) {
+    const N: usize = 32;
+    let arc: Vec<Pos2> = (0..=N)
+        .map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2 - 1.05 + 2.1 * (i as f32 / N as f32);
+            centre + Vec2::angled(a) * (rayon - 0.5)
+        })
+        .collect();
+    let trait_ = egui::epaint::PathStroke::new_uv(1.0_f32, move |_, pos: Pos2| {
+        let k = (1.0 - (pos.x - centre.x).abs() / (rayon * 0.9)).clamp(0.0, 1.0);
+        with_alpha(Color32::WHITE, (alpha * k).round() as u8)
+    });
+    painter.add(egui::Shape::line(arc, trait_));
+}
+
+/// Lueur intérieure de l'accent sur les 10 px du bas du disque.
+fn lumiere_basse(painter: &egui::Painter, centre: Pos2, rayon: f32, accent: Color32) {
+    const SEGMENTS: usize = 24;
+    let (a0, a1) = (std::f32::consts::FRAC_PI_2 - 0.85, std::f32::consts::FRAC_PI_2 + 0.85);
+    let mut mesh = egui::epaint::Mesh::default();
+    for i in 0..=SEGMENTS {
+        let a = a0 + (a1 - a0) * i as f32 / SEGMENTS as f32;
+        let v = Vec2::angled(a);
+        mesh.colored_vertex(centre + v * (rayon - 0.5), with_alpha(accent, 89));
+        mesh.colored_vertex(centre + v * (rayon - 10.0), Color32::TRANSPARENT);
+    }
+    for i in 0..SEGMENTS as u32 {
+        let k = 2 * i;
+        mesh.add_triangle(k, k + 2, k + 1);
+        mesh.add_triangle(k + 1, k + 2, k + 3);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Coupe le libellé de résultat en deux lignes (« 12 fichiers » / « rangés »).
+fn deux_lignes(texte: &str) -> (String, String) {
+    match texte.rfind(' ') {
+        Some(i) => (texte[..i].to_string(), texte[i + 1..].to_string()),
+        None => (texte.to_string(), String::new()),
+    }
+}
+
+/// Lance le rangement dans un fil de fond : un dossier actif à la fois, pour publier l'avancement.
+/// Le fil possède ses copies des dossiers et des règles et ne touche jamais l'application : le
+/// résultat complet revient par le canal et n'est appliqué que sur le fil principal.
+pub(crate) fn lancer_lot_de_fond(
+    folders: Vec<Folder>,
+    rules: Vec<Rule>,
+    monthly_used: u32,
+    batch_id: u64,
+    dry_run: bool,
+) -> std::sync::mpsc::Receiver<LotMsg> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut runner = Runner { monthly_used, batch_id, dry_run, commands: Box::new(crate::system::SystemCommands), only_paths: None };
+        // Même ordre qu'un lot synchrone : dossiers actifs triés par priorité, identifiant en secours.
+        let mut dossiers: Vec<Folder> = folders.into_iter().filter(|f| f.enabled).collect();
+        dossiers.sort_by_key(|f| (f.priority, f.id));
+        let total = dossiers.len();
+        let now = SystemTime::now();
+        let (mut matched, mut scanned) = (0, 0);
+        let mut history = Vec::new();
+        for (i, dossier) in dossiers.iter().enumerate() {
+            let outcome = runner.run(std::slice::from_ref(dossier), &rules, now);
+            matched += outcome.matched;
+            scanned += outcome.scanned;
+            history.extend(outcome.history);
+            if tx.send(LotMsg::Avancement { faits: i + 1, total }).is_err() {
+                return; // interface fermée : inutile de continuer
+            }
+        }
+        let _ = tx.send(LotMsg::Fini(LotResultat { matched, scanned, history, monthly_used: runner.monthly_used, dry_run }));
+    });
+    rx
+}
+
+/// Libellé de résultat affiché sur le bouton pendant deux secondes.
+fn libelle_resultat(matched: usize, failed: usize) -> String {
+    let base = match matched {
+        0 => "Rien à ranger".to_string(),
+        1 => "1 fichier rangé".to_string(),
+        n => format!("{n} fichiers rangés"),
+    };
+    match failed {
+        0 => base,
+        f => format!("{base} · {f} échec(s)"),
+    }
+}
+
+/// Bord gauche des icônes du menu : la colonne sur laquelle le logo s'aligne.
+fn menu_icone_gauche(colonne: Rect) -> f32 {
+    colonne.left() + 12.0 + 26.0 - MENU_ICONE_TAILLE / 2.0
+}
+
+/// Icône du logo dans la bande d'en-tête de la barre latérale : bord gauche sur la colonne des
+/// icônes du menu, à `MENU_MARGE_HAUT` du haut.
+fn logo_icone_rect(colonne: Rect) -> Rect {
+    let top = colonne.top() + MENU_MARGE_HAUT;
+    Rect::from_min_size(Pos2::new(menu_icone_gauche(colonne), top), Vec2::splat(LOGO_MENU_H))
+}
+
+/// Bande du titre « MENU », sous le logo et au-dessus du premier item. Place et marge d'avant T12
+/// (22 px du bord de la barre).
+fn menu_titre_rect(colonne: Rect) -> Rect {
+    let top = colonne.top() + MENU_MARGE_HAUT + LOGO_MENU_H + MENU_ECART_LOGO;
+    Rect::from_min_size(Pos2::new(colonne.left() + 22.0, top), Vec2::new(232.0, MENU_TITRE_H))
+}
+
+/// Disque du bouton « Organiser maintenant » dans la carte d'aperçu (direction v2).
+fn bouton_carte_rect(hero: Rect) -> Rect {
+    Rect::from_center_size(Pos2::new(hero.right() - BOUTON_CENTRE_DROITE, hero.top() + BOUTON_CENTRE_HAUT), Vec2::splat(BOUTON_D))
+}
+
+/// Centre de l'anneau « Dernier lot » : à gauche du bouton (32 px d'écart), ou à sa place quand il
+/// n'y a rien à organiser.
+fn anneau_carte_centre(hero: Rect, avec_bouton: bool) -> Pos2 {
+    let droite = if avec_bouton { ANNEAU_CENTRE_DROITE } else { BOUTON_CENTRE_DROITE };
+    Pos2::new(hero.right() - droite, hero.top() + BOUTON_CENTRE_HAUT)
+}
+
+/// Couleur du dégradé vertical du disque, pour `t` de 0 (haut) à 1 (bas) : accent × 0,80 en haut
+/// puis accent × 0,64 en bas, interpolation linéaire.
+fn disque_teinte(accent: Color32, t: f32) -> Color32 {
+    let facteur = 0.80 - 0.16 * t.clamp(0.0, 1.0);
+    let canal = |c: u8| (c as f32 * facteur).round() as u8;
+    Color32::from_rgb(canal(accent.r()), canal(accent.g()), canal(accent.b()))
+}
+
+/// Disque rempli d'un dégradé vertical : un seul maillage à sommets partagés, pour que la teinte
+/// s'interpole d'une rangée à l'autre sans jointure visible, plus un contour lissé qui donne des
+/// bords anti-crénelés au cercle.
+fn disque_degrade(painter: &egui::Painter, centre: Pos2, rayon: f32, accent: Color32) {
+    const BANDES: u32 = 64;
+    let teinte = move |y: f32| disque_teinte(accent, (y - centre.y + rayon) / (2.0 * rayon));
+    let mut mesh = egui::epaint::Mesh::default();
+    let mut contour_gauche = Vec::with_capacity(BANDES as usize + 1);
+    let mut contour = Vec::with_capacity(BANDES as usize * 2);
+    for i in 0..=BANDES {
+        // Pas angulaire : les rangées sont régulières en haut et en bas.
+        let a = std::f32::consts::PI * i as f32 / BANDES as f32;
+        let (y, demi) = (centre.y - rayon * a.cos(), rayon * a.sin());
+        let (g, d) = (Pos2::new(centre.x - demi, y), Pos2::new(centre.x + demi, y));
+        mesh.colored_vertex(g, teinte(y));
+        mesh.colored_vertex(d, teinte(y));
+        contour_gauche.push(g);
+        contour.push(d);
+    }
+    for i in 0..BANDES {
+        let k = 2 * i;
+        mesh.add_triangle(k, k + 1, k + 2);
+        mesh.add_triangle(k + 1, k + 3, k + 2);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    // Le maillage n'est pas anti-crénelé : ce trait suit le même cercle et lisse le bord.
+    contour.extend(contour_gauche.into_iter().rev().skip(1).take(BANDES as usize - 1));
+    painter.add(egui::Shape::closed_line(contour, egui::epaint::PathStroke::new_uv(1.0, move |_, p| teinte(p.y))));
+}
+
+/// Bouton « Organiser maintenant » de la carte d'aperçu (direction v2) : disque ambré sans socle,
+/// ombre très diffuse, halo fixe, faisceau tournant et avancement blanc. Renvoie vrai si cliqué.
+fn peintre_bouton(ui: &mut egui::Ui, rect: Rect, accent: Color32, enabled: bool, animated: bool, affichage: BoutonAffichage<'_>) -> bool {
+    let ctx = ui.ctx().clone();
+    let rayon = rect.width() / 2.0;
+    let en_cours = affichage.part.is_some();
+    let cliquable = enabled && !en_cours;
+    let sense = if cliquable { egui::Sense::click() } else { egui::Sense::hover() };
+    let mut resp = ui.interact(rect, egui::Id::new("bouton-organiser"), sense);
+    // Zone active circulaire : les coins du carré ne comptent pas.
+    let centre_repos = rect.center();
+    let dans_le_disque = |p: Pos2| p.distance(centre_repos) < rayon;
+    // Survol (160 ms, ease-out cubique) et appui (réaction immédiate) ; coupés par
+    // « Réduire les animations » ou quand l'application est en veille.
+    let t = ctx.animate_bool_with_time(resp.id.with("survol"), resp.hovered() && cliquable, 0.16);
+    let survol = if animated {
+        1.0 - (1.0 - t).powi(3)
+    } else if resp.hovered() && cliquable {
+        1.0
+    } else {
+        0.0
+    };
+    let appui = cliquable && resp.is_pointer_button_down_on();
+    let mvt = bouton_mouvement(animated, !enabled, survol, appui);
+    let centre = centre_repos + Vec2::new(0.0, mvt.enfonce);
+    let r = rayon * mvt.echelle;
+    let p = ui.painter().clone();
+    let p = &p;
+
+    if enabled {
+        // Ombre portée très diffuse, puis halo fixe ; l'ombre se resserre à l'appui.
+        let (dy, marge, force) = if appui {
+            (8.0, 12.0, 0.55)
+        } else if survol > 0.5 {
+            (21.0, 16.0, 0.62)
+        } else {
+            (18.0, 16.0, 0.60)
+        };
+        let ombre = Rect::from_center_size(centre + Vec2::new(0.0, dy), Vec2::splat(2.0 * (r - marge)));
+        let teinte_ombre =
+            Color32::from_rgb((accent.r() as f32 * 0.14) as u8, (accent.g() as f32 * 0.14) as u8, (accent.b() as f32 * 0.14) as u8);
+        p.add(outer_glow(&ctx, ombre, r - marge, teinte_ombre, force, 0.0));
+        let halo = if en_cours { 0.25 } else { 0.2 + mvt.halo };
+        let grow = if survol > 0.5 { 1.0 } else { 0.0 };
+        p.add(outer_glow(&ctx, Rect::from_center_size(centre, Vec2::splat(2.0 * r)), r, accent, halo, grow));
+    }
+
+    // Fond, reflet et lumières : disque ambré, ou verre en veille.
+    if enabled {
+        disque_degrade(p, centre, r, accent);
+        reflet(p, centre, r);
+        lumiere_haute(p, centre, r, 26.0);
+        lumiere_basse(p, centre, r, accent);
+    } else {
+        p.circle_filled(centre, r, glass(26));
+        lumiere_haute(p, centre, r, 8.0);
+    }
+    // Voile de l'avancement : le faisceau s'éteint, l'arc blanc reste la seule lumière.
+    if en_cours {
+        p.circle_filled(centre, r, Color32::from_black_alpha(15));
+    }
+    // Faisceau : visible au repos, au survol et à l'appui ; éteint en veille, pendant l'avancement
+    // et le résultat. Supprimé (pas figé) quand « Réduire les animations » est actif.
+    let visible = animated && enabled && !en_cours;
+    let fondu = if animated { ctx.animate_bool_with_time(resp.id.with("faisceau"), visible, 0.24) } else { 0.0 };
+    if let Some(tete) = angle_faisceau(ctx.input(|i| i.time), visible) {
+        let force = if appui { 0.5 } else { 0.8 + 0.2 * survol };
+        faisceau(p, centre, r, accent, tete, fondu * force);
+        ctx.request_repaint();
+    }
+    // Avancement : piste intérieure (rayon 46, trait 3) et arc blanc.
+    if let Some(part) = affichage.part {
+        let piste: Vec<Pos2> = (0..96)
+            .map(|i| {
+                let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * (i as f32 / 96.0);
+                centre + Vec2::angled(a) * 46.0
+            })
+            .collect();
+        p.add(egui::Shape::closed_line(piste, Stroke::new(3.0_f32, Color32::from_white_alpha(51))));
+        arc_progression(p, centre, 46.0, part, Color32::from_white_alpha(235), 3.0);
+    }
+
+    // Libellé : « Organiser / maintenant », « NN% / EN COURS » ou le résultat sur deux lignes.
+    let couleur = if enabled { Color32::WHITE } else { with_alpha(Color32::WHITE, 140) };
+    let ombre_texte = Color32::from_rgba_unmultiplied(
+        (accent.r() as f32 * 0.24) as u8,
+        (accent.g() as f32 * 0.24) as u8,
+        (accent.b() as f32 * 0.24) as u8,
+        if enabled { 115 } else { 0 },
+    );
+    let ecrire = |pos: Pos2, texte: &str, font: &egui::FontId, couleur: Color32| {
+        if enabled {
+            p.text(pos + Vec2::new(0.0, 1.0), egui::Align2::CENTER_CENTER, texte, font.clone(), ombre_texte);
+        }
+        p.text(pos, egui::Align2::CENTER_CENTER, texte, font.clone(), couleur);
+    };
+    let font = egui::FontId::new(15.0, bold());
+    let large = 2.0 * r - 22.0;
+    match (affichage.part, affichage.resultat) {
+        (Some(part), Some(texte)) if part >= 1.0 => {
+            let (haut, bas) = deux_lignes(texte);
+            let haut = ellipsize(p, &haut, &font, large);
+            let bas = ellipsize(p, &bas, &font, large);
+            ecrire(Pos2::new(centre.x, centre.y - 9.0), &haut, &font, couleur);
+            ecrire(Pos2::new(centre.x, centre.y + 9.0), &bas, &font, couleur);
+        }
+        (Some(part), _) => {
+            let pct = format!("{}%", (part * 100.0).round() as u32);
+            ecrire(Pos2::new(centre.x, centre.y - 6.0), &pct, &egui::FontId::new(22.0, bold()), couleur);
+            ecrire(Pos2::new(centre.x, centre.y + 12.0), "EN COURS", &egui::FontId::new(10.0, semibold()), with_alpha(Color32::WHITE, 204));
+        }
+        (None, _) => {
+            let haut = ellipsize(p, "Organiser", &font, large);
+            let bas = ellipsize(p, "maintenant", &font, large);
+            ecrire(Pos2::new(centre.x, centre.y - 9.0), &haut, &font, couleur);
+            ecrire(Pos2::new(centre.x, centre.y + 9.0), &bas, &font, couleur);
+        }
+    }
+    // Focus clavier : anneau de l'accent à 4 px du bord du disque.
+    if resp.has_focus() {
+        p.circle_stroke(centre, r + 4.0, Stroke::new(2.0_f32, accent));
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Organiser maintenant"));
+    // Curseur et info-bulle seulement sur le disque ; le clavier reste accepté.
+    if resp.hover_pos().is_some_and(dans_le_disque) {
+        resp = if !enabled {
+            resp.on_hover_text("L'application est en veille")
+        } else if en_cours {
+            resp.on_hover_text("Organisation en cours…")
+        } else {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Lance toutes les règles maintenant (annulable dans l'Historique).")
+        };
+    }
+    let clavier = cliquable && resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+    clavier || (cliquable && resp.clicked() && resp.interact_pointer_pos().is_some_and(dans_le_disque))
 }
 
 /// Lien texte cliquable ; true si cliqué.
@@ -2354,6 +3001,12 @@ impl eframe::App for App {
             self.refresh_access();
         }
         self.poll_watcher();
+        self.recevoir_lot(clock);
+        if let Some(lot) = &self.lot {
+            // L'anneau suit l'avancement ; le résultat s'efface après deux secondes.
+            let delai = if lot.resultat.is_some() { 200 } else { 50 };
+            ctx.request_repaint_after(std::time::Duration::from_millis(delai));
+        }
         self.update_tick(ctx, clock);
         self.handle_menubar(ctx);
         self.sound_tick(ctx);
@@ -2388,22 +3041,24 @@ impl eframe::App for App {
                 return;
             }
 
-            egui::TopBottomPanel::top("topbar").exact_height(56.0).frame(egui::Frame::none().fill(PANEL_GLASS)).show_inside(ui, |ui| {
+            egui::TopBottomPanel::top("topbar").exact_height(TOPBAR_H).frame(egui::Frame::none().fill(PANEL_GLASS)).show_inside(ui, |ui| {
                 self.top_bar(ui);
             });
 
-            egui::SidePanel::left("sidebar").resizable(false).exact_width(256.0).frame(egui::Frame::none().fill(PANEL_GLASS)).show_inside(
-                ui,
-                |ui| {
+            egui::SidePanel::left("sidebar")
+                .resizable(false)
+                .exact_width(SIDEBAR_W)
+                .frame(egui::Frame::none().fill(PANEL_GLASS))
+                .show_inside(ui, |ui| {
                     self.sidebar(ui);
-                },
-            );
+                });
 
             // Contenu : le défilement va jusqu'au bas de la fenêtre ; un fondu efface les cartes en bas.
             let content = ui.available_rect_before_wrap();
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 egui::Frame::none().inner_margin(egui::Margin::symmetric(28.0, 0.0)).show(ui, |ui| {
-                    ui.add_space(24.0);
+                    // Même bande que l'en-tête du menu : « Aperçu » s'aligne sur le haut de la carte.
+                    ui.add_space(MENU_BAND_H);
                     self.notices(ui);
                     match self.tab {
                         Tab::Dashboard => self.dashboard(ui),
@@ -2418,10 +3073,8 @@ impl eframe::App for App {
             bottom_fade(ui, content, screen, bg_time, accent_now);
 
             // Message / bandeau « Annuler » par-dessus le fondu.
-            let bar = Rect::from_min_max(
-                Pos2::new(content.left() + 28.0, content.bottom() - 52.0),
-                Pos2::new(content.right() - 28.0, content.bottom() - 4.0),
-            );
+            let bar_bas = (content.bottom() - 4.0).max(content.top() + 52.0);
+            let bar = Rect::from_min_max(Pos2::new(content.left() + 28.0, bar_bas - 48.0), Pos2::new(content.right() - 28.0, bar_bas));
             let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::left_to_right(Align::Center)));
             let pending = self.undo_folder.as_ref().map(|u| (u.folder.path.display().to_string(), u.rules.len(), u.at.elapsed().as_secs()));
             match pending {
@@ -2495,14 +3148,8 @@ impl App {
 
         // La recherche part 25 px à gauche du début du contenu (barre latérale 256 px + marge 28 px)
         // et prend tout l'espace libre jusqu'aux boutons de droite.
-        let run_label = if rect.width() >= 1300.0 { "Organiser maintenant" } else { "Organiser" };
-        let right_w = top_bar_right_width(
-            btn_width(ui, run_label, true),
-            btn_width(ui, "Aperçu simulation", false),
-            wide,
-            ui.spacing().item_spacing.x,
-        );
-        let search_left = rect.left() + 256.0 + 28.0 - 25.0;
+        let right_w = top_bar_right_width(btn_width(ui, "Aperçu simulation", false), wide, ui.spacing().item_spacing.x);
+        let search_left = rect.left() + SIDEBAR_W + 28.0 - 25.0;
         let search_right = rect.right() - 16.0 - right_w - 12.0;
         let search_w = (search_right - search_left).clamp(SEARCH_MIN_W, 640.0);
         let search_rect = Rect::from_min_size(Pos2::new(search_left, rect.center().y - 17.0), Vec2::new(search_w, 34.0));
@@ -2520,6 +3167,8 @@ impl App {
             }
             lui.add_space(10.0);
         }
+        // Identité de l'app : le logo vit dans la barre latérale, aligné sur la colonne des icônes
+        // du menu. La barre du haut garde la place des feux de la fenêtre à gauche.
 
         // --- centre : recherche
         let search_id = egui::Id::new("global-search");
@@ -2572,14 +3221,6 @@ impl App {
             }
             rui.add_space(4.0);
         }
-        let enabled = self.app_enabled;
-        let run = rui.add_enabled_ui(enabled, |ui| btn(ui, run_label, Btn::Primary, accent, Some(Icon::Bolt))).inner;
-        let run = run
-            .on_hover_text("Lance toutes les règles maintenant (annulable dans l'Historique).")
-            .on_disabled_hover_text("Application en veille.");
-        if run.clicked() {
-            self.run_batch(false);
-        }
         let preview = btn(&mut rui, "Aperçu simulation", Btn::Ghost, accent, None).on_hover_text("Simule, sans toucher aux fichiers.");
         if preview.clicked() {
             self.run_batch(true);
@@ -2616,6 +3257,38 @@ impl App {
             (folder_pos, r.priority, r.id)
         });
         order.into_iter().map(|r| r.id).collect()
+    }
+
+    /// Indice de la règle dans son dossier (ordre d'affichage) et nombre de règles du dossier.
+    fn rule_pos_in_folder(&self, order: &[u64], rid: u64) -> Option<(usize, usize)> {
+        let folder = self.rules.iter().find(|r| r.id == rid)?.folder_ids.first().copied()?;
+        let ids: Vec<u64> =
+            order.iter().copied().filter(|id| self.rules.iter().any(|r| r.id == *id && r.folder_ids.first() == Some(&folder))).collect();
+        let pos = ids.iter().position(|id| *id == rid)?;
+        Some((pos, ids.len()))
+    }
+
+    /// Déplace une règle dans `order` (indice `from`, onglet `hovered`, insertion `insert`), sans sortir de son dossier.
+    /// Réécrit les priorités du dossier à 0, 1, 2… et garde la règle déplacée sélectionnée.
+    fn move_rule_in_order(&mut self, order: &[u64], from: usize, hovered: usize, insert: usize) -> Option<u64> {
+        let source_id = *order.get(from)?;
+        let hovered_id = *order.get(hovered)?;
+        let folder_of = |rules: &[Rule], id: u64| rules.iter().find(|r| r.id == id).and_then(|r| r.folder_ids.first().copied());
+        let folder = folder_of(&self.rules, source_id)?;
+        if folder_of(&self.rules, hovered_id) != Some(folder) {
+            return None;
+        }
+        let mut members: Vec<usize> =
+            (0..self.rules.len()).filter(|&i| self.rules[i].folder_ids.first().copied() == Some(folder)).collect();
+        members.sort_by_key(|&i| (self.rules[i].priority, self.rules[i].id));
+        let from_local = members.iter().position(|&i| self.rules[i].id == source_id)?;
+        let insert_local = order.iter().take(insert).filter(|id| members.iter().any(|&i| self.rules[i].id == **id)).count();
+        reorder(&mut members, from_local, insert_local);
+        for (pos, &i) in members.iter().enumerate() {
+            self.rules[i].priority = pos as i64;
+        }
+        self.selected_rule = self.rule_order().iter().position(|r| *r == source_id).unwrap_or(0);
+        Some(source_id)
     }
 
     fn new_rule(&mut self) {
@@ -2721,27 +3394,26 @@ impl App {
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let accent = self.accent();
-        // Identité de l'app, avant le menu.
-        ui.add_space(16.0);
-        ui.horizontal(|ui| {
-            ui.add_space(20.0);
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
-            let logo = fitted_texture(ui.ctx(), "app-logo", APP_ICON_PNG, r.width());
-            paint_fitted(ui.painter(), &logo, r, Color32::WHITE);
-            ui.add_space(10.0);
-            let width = WORDMARK_SIDEBAR_W;
-            let mark = fitted_texture(ui.ctx(), "wordmark", WORDMARK_PNG, width);
-            let (rect, resp) =
-                ui.allocate_exact_size(Vec2::new(width, width * mark.size_vec2().y / mark.size_vec2().x), egui::Sense::hover());
-            paint_fitted(ui.painter(), &mark, rect, Color32::WHITE);
-            resp.on_hover_text("OrganizeMyFiles");
-        });
-        ui.add_space(22.0);
-        ui.horizontal(|ui| {
-            ui.add_space(22.0);
-            ui.label(RichText::new("MENU").size(13.5).family(semibold()).color(text_label()));
-        });
-        ui.add_space(8.0);
+        // En-tête : le logo, aligné sur la colonne d'icônes du menu, puis le titre « MENU ».
+        // La bande amène le premier item à hauteur du haut de la carte de l'Aperçu.
+        let colonne = ui.max_rect();
+        let logo = logo_icone_rect(colonne);
+        let icone = fitted_texture(ui.ctx(), "app-logo", APP_ICON_PNG, logo.width());
+        paint_fitted(ui.painter(), &icone, logo, Color32::WHITE);
+        let marque_l = logo.width() * WORDMARK_RATIO;
+        let marque = fitted_texture(ui.ctx(), "wordmark", WORDMARK_PNG, marque_l);
+        let marque_rect =
+            Rect::from_min_size(Pos2::new(logo.right() + 8.0, logo.center().y - logo.height() / 2.0), Vec2::new(marque_l, logo.height()));
+        paint_fitted(ui.painter(), &marque, marque_rect, Color32::WHITE);
+        let titre = menu_titre_rect(colonne);
+        ui.painter().text(
+            Pos2::new(titre.left(), titre.center().y),
+            egui::Align2::LEFT_CENTER,
+            "MENU",
+            egui::FontId::new(13.5, semibold()),
+            text_label(),
+        );
+        ui.add_space(MENU_BAND_H);
 
         for (tab, label, icon, _desc) in TABS {
             let active = self.tab == *tab;
@@ -2752,7 +3424,7 @@ impl App {
             };
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                let (rect, response) = ui.allocate_exact_size(Vec2::new(232.0, 40.0), egui::Sense::click());
+                let (rect, response) = ui.allocate_exact_size(Vec2::new(232.0, MENU_ITEM_H), egui::Sense::click());
                 let p = ui.painter();
                 if active {
                     p.rect_filled(rect, Rounding::same(10.0), with_alpha(accent, 38));
@@ -2765,7 +3437,7 @@ impl App {
                     p.rect_filled(rect, Rounding::same(10.0), glass(12));
                 }
                 let fg = if active { accent } else { text_dim() };
-                draw_icon(p, Pos2::new(rect.left() + 26.0, rect.center().y), *icon, fg, 17.0);
+                draw_icon(p, Pos2::new(rect.left() + 26.0, rect.center().y), *icon, fg, MENU_ICONE_TAILLE);
                 p.text(
                     Pos2::new(rect.left() + 46.0, rect.center().y),
                     egui::Align2::LEFT_CENTER,
@@ -2789,12 +3461,16 @@ impl App {
                     self.tab = *tab;
                 }
             });
-            ui.add_space(2.0);
+            ui.add_space(MENU_ITEM_GAP);
         }
 
+        // Le bouton « Organiser maintenant » vit dans la carte d'aperçu (voir `dashboard`).
+
         // Pied : état de l'application, collé en bas de la barre.
-        let avail = ui.max_rect();
-        let rect = Rect::from_min_size(Pos2::new(avail.left() + 12.0, avail.bottom() - 16.0 - 64.0), Vec2::new(232.0, 64.0));
+        let rect = Rect::from_min_size(
+            Pos2::new(colonne.left() + 12.0, colonne.bottom() - SIDEBAR_FOOTER_BOTTOM - SIDEBAR_FOOTER_H),
+            Vec2::new(232.0, SIDEBAR_FOOTER_H),
+        );
         ui.painter().rect_filled(rect, Rounding::same(12.0), with_alpha(CANVAS, 150));
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(12.0)).layout(Layout::top_down(Align::Min)));
         c.horizontal(|ui| {
@@ -2867,14 +3543,26 @@ impl App {
             );
         }
         let mut go: Option<Tab> = None;
-        let mut organise = false;
-        let mut preview = false;
         let mut new_rule = false;
-        let text_w = (avail - 250.0).max(260.0);
-        let inner = Rect::from_min_size(hero.min + Vec2::new(28.0, 24.0), Vec2::new(text_w, hero.height() - 48.0));
+        let text_w = (avail - 360.0).max(260.0);
+        // « APERÇU » revient en haut à gauche de la carte, comme avant la refonte.
+        let h_label = ui.fonts(|f| f.row_height(&egui::FontId::new(13.0, semibold())));
+        let label_top = hero.min.y + 24.0;
+        let inner_label = Rect::from_min_size(Pos2::new(hero.min.x + 28.0, label_top), Vec2::new(text_w, h_label));
+        let mut l = ui.new_child(egui::UiBuilder::new().max_rect(inner_label).layout(Layout::top_down(Align::Min)));
+        l.label(RichText::new("APERÇU").size(13.0).family(semibold()).color(text_label()));
+        // Titre et sous-titres : centrés verticalement sous « APERÇU » quand l'appli est prête ;
+        // un peu plus bas, le bouton d'action est dans la barre latérale.
+        let centred = matches!(state, HeroState::Ready | HeroState::Done);
+        let mut top = label_top + h_label + 6.0;
+        if centred {
+            let h_title = ui.fonts(|f| f.row_height(&egui::FontId::new(34.0, bold())));
+            let block_h = h_title + 2.0 + 26.0;
+            let libre = (hero.max.y - 24.0) - top;
+            top += ((libre - block_h) / 2.0).max(0.0);
+        }
+        let inner = Rect::from_min_size(Pos2::new(hero.min.x + 28.0, top), Vec2::new(text_w, hero.height() - 48.0));
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
-        c.label(RichText::new("APERÇU").size(13.0).family(semibold()).color(text_label()));
-        c.add_space(4.0);
         c.label(RichText::new(&title).size(34.0).family(bold()).color(Color32::WHITE));
         c.add_space(2.0);
         let badge = subs.len() > 1;
@@ -2890,48 +3578,26 @@ impl App {
                 }
             }
         });
-        c.add_space(12.0);
-        c.horizontal(|ui| match state {
-            HeroState::NoFolder => {
-                if pill(ui, "Ajouter un dossier", accent, true, true).clicked() {
-                    go = Some(Tab::Folders);
+        if !centred {
+            c.add_space(12.0);
+            c.horizontal(|ui| match state {
+                HeroState::NoFolder => {
+                    if pill(ui, "Ajouter un dossier", accent, true, true).clicked() {
+                        go = Some(Tab::Folders);
+                    }
                 }
-            }
-            HeroState::NoRule => {
-                if pill(ui, "Créer une règle", accent, true, true).clicked() {
-                    new_rule = true;
+                HeroState::NoRule => {
+                    if pill(ui, "Créer une règle", accent, true, true).clicked() {
+                        new_rule = true;
+                    }
                 }
-            }
-            HeroState::Ready | HeroState::Done => {
-                // Le halo est peint derrière le bouton : on réserve sa place avant de dessiner le bouton.
-                let glow_slot = ui.painter().add(egui::Shape::Noop);
-                let run = pill(ui, "Organiser maintenant", accent, true, true)
-                    .on_hover_text("Lance toutes les règles maintenant (annulable dans l'Historique).");
-                let animated = self.animated() && self.app_enabled;
-                let phase = if animated { (ctx.input(|i| i.time) / 1.8).fract() as f32 } else { 0.3 };
-                if self.app_enabled {
-                    ui.painter().set(
-                        glow_slot,
-                        outer_glow(
-                            &ctx,
-                            run.rect,
-                            run.rect.height() / 2.0,
-                            accent,
-                            glow_breath(phase, 0.02, 0.02),
-                            2.0 * (phase * std::f32::consts::TAU).sin().abs(),
-                        ),
-                    );
-                }
-                if animated {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(33));
-                }
-                organise = run.clicked() && self.app_enabled;
-                ui.add_space(10.0);
-                preview = pill(ui, "Aperçu", accent, false, true).on_hover_text("Simule, sans toucher aux fichiers.").clicked();
-            }
-        });
-        // Anneau : part des fichiers concernés lors du dernier passage.
-        let center = Pos2::new(hero.right() - 100.0, hero.center().y - 4.0);
+                HeroState::Ready | HeroState::Done => {}
+            });
+        }
+        // Anneau « Dernier lot » : à gauche du bouton quand il y a quelque chose à organiser, sinon
+        // à sa place (100 px du bord droit). Même rythme vertical dans les deux cas.
+        let avec_bouton = matches!(state, HeroState::Ready | HeroState::Done);
+        let centre_anneau = anneau_carte_centre(hero, avec_bouton);
         let (frac, pct_text, caption, kicker) = match self.last_run {
             Some((matched, _, scanned)) if scanned > 0 => (
                 matched as f32 / scanned as f32,
@@ -2941,17 +3607,38 @@ impl App {
             ),
             _ => (0.0, "—".to_string(), "Pas encore d'analyse".to_string(), "ANALYSE"),
         };
-        ring(ui.painter(), center, 50.0, frac * ease, accent);
+        ring(ui.painter(), centre_anneau, 50.0, frac * ease, accent);
         let p = ui.painter();
         p.text(
-            Pos2::new(center.x, center.y - 78.0),
+            Pos2::new(centre_anneau.x, hero.top() + 32.0),
             egui::Align2::CENTER_CENTER,
             kicker,
             egui::FontId::new(13.0, semibold()),
             text_label(),
         );
-        p.text(center, egui::Align2::CENTER_CENTER, pct_text, egui::FontId::new(26.0, bold()), Color32::WHITE);
-        p.text(Pos2::new(center.x, center.y + 76.0), egui::Align2::CENTER_CENTER, caption, egui::FontId::proportional(14.0), text_dim());
+        p.text(centre_anneau, egui::Align2::CENTER_CENTER, pct_text, egui::FontId::new(26.0, bold()), Color32::WHITE);
+        p.text(
+            Pos2::new(centre_anneau.x, hero.top() + 181.0),
+            egui::Align2::CENTER_CENTER,
+            caption,
+            egui::FontId::proportional(14.0),
+            text_dim(),
+        );
+
+        // Bouton « Organiser maintenant » : disque ambré dans la carte, à droite de l'anneau.
+        if avec_bouton {
+            let (part, resultat) = match &self.lot {
+                Some(lot) => match &lot.resultat {
+                    Some((_, texte)) => (Some(1.0), Some(texte.clone())),
+                    None => (Some(part_anneau(lot.faits, lot.total)), None),
+                },
+                None => (None, None),
+            };
+            let affichage = BoutonAffichage { part, resultat: resultat.as_deref() };
+            if peintre_bouton(ui, bouton_carte_rect(hero), accent, self.app_enabled, self.animated(), affichage) {
+                self.run_batch_async();
+            }
+        }
         ui.add_space(vgap);
 
         // ---------------------------------------------------------------- tuiles
@@ -3012,12 +3699,6 @@ impl App {
         }
         if new_rule {
             self.new_rule();
-        }
-        if preview {
-            self.run_batch(true);
-        }
-        if organise {
-            self.run_batch(false);
         }
     }
 
@@ -3642,25 +4323,67 @@ impl App {
 
         // ---- onglets de règles (filtrés par la recherche globale)
         let q = self.search.trim().to_lowercase();
+        let mut tab_drop: Option<(usize, usize, usize)> = None;
+        let mut arrow: Option<i32> = None;
         if simple {
             if btn(ui, "Toutes les règles", Btn::Ghost, accent, Some(Icon::Undo)).clicked() {
                 self.simple_view = SimpleView::Home;
             }
         } else {
+            // Rangée déplaçable : poignée + dépôt horizontal, flèches pour la règle sélectionnée.
             ui.horizontal_wrapped(|ui| {
                 for (i, rid) in order.iter().enumerate() {
                     let Some(r) = self.rules.iter().find(|r| r.id == *rid) else { continue };
-                    if !q.is_empty() && i != sel && !self.rule_matches(r, &q) {
+                    let filtered = !q.is_empty() && i != sel && !self.rule_matches(r, &q);
+                    if filtered {
                         continue;
                     }
                     let name: String = r.name.chars().take(32).collect();
-                    if rule_tab(ui, &format!("Règle {} : {}", i + 1, name), i == sel, r.enabled, accent).clicked() {
-                        self.selected_rule = i;
-                        self.simple_step = 1;
+                    let enabled = r.enabled;
+                    ui.horizontal(|ui| {
+                        ui.dnd_drag_source(egui::Id::new(("tab-drag", rid)), DragRow { list: 4, idx: i }, |ui| {
+                            let (grip, _) = ui.allocate_exact_size(Vec2::new(12.0, 26.0), egui::Sense::hover());
+                            draw_icon(&ui.painter().clone(), grip.center(), Icon::Grip, text_dim(), 14.0);
+                        });
+                        let tab = rule_tab(ui, &format!("Règle {} : {}", i + 1, name), i == sel, enabled, accent);
+                        if tab.clicked() {
+                            self.selected_rule = i;
+                            self.simple_step = 1;
+                        }
+                        let zone = ui.interact(tab.rect, egui::Id::new(("tab-drop", rid)), egui::Sense::hover());
+                        if let Some((from, insert)) = drop_target_h(ui, &zone, 4, i) {
+                            tab_drop = Some((from, insert, i));
+                        }
+                    });
+                }
+                if let Some((pos, n)) = self.rule_pos_in_folder(&order, order[sel]) {
+                    if n > 1 {
+                        ui.add_space(6.0);
+                        if arrow_button(ui, "↑", "Monter la règle", pos > 0) {
+                            arrow = Some(-1);
+                        }
+                        if arrow_button(ui, "↓", "Descendre la règle", pos + 1 < n) {
+                            arrow = Some(1);
+                        }
                     }
                 }
             });
         }
+        if let Some((from, insert, hovered)) = tab_drop {
+            self.move_rule_in_order(&order, from, hovered, insert);
+        }
+        if let Some(delta) = arrow {
+            let at = self.selected_rule;
+            if delta < 0 && at > 0 {
+                self.move_rule_in_order(&order, at, at - 1, at - 1);
+            } else if delta > 0 && at + 1 < order.len() {
+                self.move_rule_in_order(&order, at, at + 1, at + 2);
+            }
+        }
+        // Un dépôt ou une flèche a pu changer l'ordre : on relit l'affichage.
+        let order = self.rule_order();
+        let sel = self.selected_rule.min(order.len() - 1);
+        self.selected_rule = sel;
         ui.add_space(14.0);
 
         let rid = order[sel];
@@ -4358,8 +5081,7 @@ mod tests {
         for window_w in (980..=2200).step_by(10) {
             let window_w = window_w as f32;
             let wide = window_w >= 1280.0;
-            let run_w = if window_w >= 1300.0 { 190.0 } else { 113.0 };
-            let right_w = top_bar_right_width(run_w, 160.0, wide, 8.0);
+            let right_w = top_bar_right_width(160.0, wide, 8.0);
             let search_left = 259.0;
             let search_w = (window_w - 16.0 - right_w - 12.0 - search_left).clamp(SEARCH_MIN_W, 640.0);
             assert!(
@@ -4374,7 +5096,7 @@ mod tests {
 
     #[test]
     fn the_wide_top_bar_reserves_room_for_the_bell_and_the_gear() {
-        assert!(top_bar_right_width(113.0, 160.0, true, 8.0) > top_bar_right_width(113.0, 160.0, false, 8.0) + 2.0 * ICON_BUTTON_W);
+        assert!(top_bar_right_width(160.0, true, 8.0) > top_bar_right_width(160.0, false, 8.0) + 2.0 * ICON_BUTTON_W);
     }
 
     #[test]
@@ -4473,6 +5195,141 @@ mod tests {
     }
 
     #[test]
+    fn bouton_carte_geometrie() {
+        // Le bouton est dans la carte, à droite de l'anneau « Dernier lot », aux deux tailles.
+        for (w, h) in [(1180.0, 780.0), (980.0, 640.0)] {
+            let contenu = Rect::from_min_size(Pos2::new(SIDEBAR_W + 28.0, TOPBAR_H + 24.0), Vec2::new(w - SIDEBAR_W - 56.0, 214.0));
+            let bouton = bouton_carte_rect(contenu);
+            assert!((bouton.width() - BOUTON_D).abs() < 0.01, "disque de 108 px à {w}×{h}");
+            assert!(contenu.contains_rect(bouton), "le bouton tient dans la carte à {w}×{h}");
+            assert!((bouton.right() - (contenu.right() - 46.0)).abs() < 0.01, "46 px de marge à droite à {w}×{h}");
+            assert!((bouton.center().y - (contenu.top() + 107.0)).abs() < 0.01, "centre à 107 px du haut à {w}×{h}");
+            let anneau = anneau_carte_centre(contenu, true);
+            // 32 px entre le bord extérieur de l'anneau (rayon 50, trait 10 → 55) et le disque.
+            let ecart = bouton.left() - (anneau.x + 55.0);
+            assert!((ecart - 32.0).abs() < 0.01, "écart anneau → bouton : {ecart} px à {w}×{h}");
+            assert!(bouton.left() > anneau.x, "le bouton est à droite de l'anneau à {w}×{h}");
+            // Sans bouton, l'anneau reprend la place de droite.
+            assert!((anneau_carte_centre(contenu, false).x - (contenu.right() - 100.0)).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn menu_lateral_retrouve_et_aere() {
+        for h in [780.0, 640.0] {
+            let colonne = Rect::from_min_max(Pos2::new(0.0, TOPBAR_H), Pos2::new(SIDEBAR_W, h));
+            let logo = logo_icone_rect(colonne);
+            let titre = menu_titre_rect(colonne);
+            // « MENU » est revenu entre le logo et le premier item.
+            assert!(logo.bottom() <= titre.top(), "le titre « MENU » est sous le logo");
+            let ecart = titre.top() - logo.bottom();
+            assert!((ecart - 2.0 * MENU_ITEM_ECART).abs() < 0.01, "écart logo → « MENU » : {ecart} px");
+            let premier = colonne.top() + MENU_BAND_H;
+            assert!(titre.bottom() <= premier, "le titre « MENU » tient dans la bande d'en-tête");
+            // L'écart sous le titre vaut celui entre deux items : la liste reste lisible.
+            assert!((premier - titre.bottom() - MENU_ITEM_ECART).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn logo_aligne_sur_la_colonne_des_icones_du_menu() {
+        for h in [780.0, 640.0] {
+            let colonne = Rect::from_min_max(Pos2::new(0.0, TOPBAR_H), Pos2::new(SIDEBAR_W, h));
+            let logo = logo_icone_rect(colonne);
+            assert!(
+                (logo.left() - menu_icone_gauche(colonne)).abs() <= 2.0,
+                "bord gauche du logo aligné sur la colonne des icônes du menu"
+            );
+            // Le logo est dans la bande d'en-tête, avec sa marge en haut.
+            assert!((logo.top() - (colonne.top() + MENU_MARGE_HAUT)).abs() < 0.01, "marge du haut du logo");
+            assert!(logo.bottom() <= colonne.top() + MENU_BAND_H, "le logo tient dans la bande d'en-tête");
+            // La première entrée du menu commence sur le haut de la carte de l'Aperçu.
+            let premier = colonne.top() + MENU_BAND_H;
+            let carte = TOPBAR_H + MENU_BAND_H;
+            assert!((premier - carte).abs() < 0.01, "premier item et haut de la carte sur la même ligne");
+        }
+    }
+
+    #[test]
+    fn faisceau_tourne_et_s_eteint_sans_animation() {
+        let a = angle_faisceau(1.0, true).expect("faisceau visible au repos");
+        let b = angle_faisceau(2.0, true).expect("faisceau visible au repos");
+        let delta = (b - a).rem_euclid(std::f32::consts::TAU);
+        assert!((delta - std::f32::consts::FRAC_PI_3).abs() < 1e-3, "le faisceau avance de 60°/s : {delta}");
+        // Un tour complet en 6 s.
+        let tour = angle_faisceau(6.0, true).unwrap() - angle_faisceau(0.0, true).unwrap();
+        assert!(tour.abs() < 1e-5, "tour complet en 6 s");
+        // Animations coupées : le faisceau est supprimé, pas figé.
+        assert_eq!(angle_faisceau(3.0, false), None, "faisceau supprimé quand les animations sont coupées");
+        // Après plusieurs jours d'ouverture, l'angle reste borné (modulo en f64).
+        let long = angle_faisceau(3.0 * 86_400.0 + 1.0, true).unwrap();
+        assert!(long.is_finite() && (-std::f32::consts::FRAC_PI_2..1.5 * std::f32::consts::PI).contains(&long));
+    }
+
+    fn blank_app() -> App {
+        App::blank(Launch {
+            bg_time: 0.0,
+            screenshot: None,
+            tab: None,
+            empty: false,
+            background: false,
+            show_intro: false,
+            intro_time: None,
+        })
+    }
+
+    #[test]
+    fn insertion_horizontale_respecte_les_bornes() {
+        let rect = Rect::from_min_size(Pos2::new(10.0, 0.0), Vec2::new(100.0, 34.0));
+        // Moitié gauche : avant l'onglet ; moitié droite : après.
+        assert_eq!(horizontal_insert(rect.left(), rect, 0).0, 0);
+        assert_eq!(horizontal_insert(rect.center().x - 0.1, rect, 2).0, 2);
+        assert_eq!(horizontal_insert(rect.center().x, rect, 2).0, 3);
+        assert_eq!(horizontal_insert(rect.right(), rect, 5).0, 6);
+        let (_, x_left) = horizontal_insert(rect.left(), rect, 1);
+        let (_, x_right) = horizontal_insert(rect.right(), rect, 1);
+        assert_eq!((x_left, x_right), (rect.left() - 3.0, rect.right() + 3.0));
+    }
+
+    #[test]
+    fn reorder_onglets_recalcule_les_priorites_et_garde_la_selection() {
+        let mut app = blank_app();
+        app.folders = vec![
+            Folder { id: 1, path: "/a".into(), enabled: true, priority: 0 },
+            Folder { id: 2, path: "/b".into(), enabled: true, priority: 1 },
+        ];
+        app.rules = vec![rule_on(10, &[1]), rule_on(11, &[1]), rule_on(12, &[1]), rule_on(20, &[2])];
+        for (r, p) in app.rules.iter_mut().zip([0, 1, 2, 0]) {
+            r.priority = p;
+        }
+        let order = app.rule_order();
+        assert_eq!(order, vec![10, 11, 12, 20]);
+        // La première règle est déposée à droite de la troisième : elle passe en dernier de son dossier.
+        assert_eq!(app.move_rule_in_order(&order, 0, 2, 3), Some(10));
+        assert_eq!(app.rule_order(), vec![11, 12, 10, 20]);
+        let prio = |id: u64| app.rules.iter().find(|r| r.id == id).unwrap().priority;
+        assert_eq!((prio(11), prio(12), prio(10), prio(20)), (0, 1, 2, 0), "priorités réécrites 0..n par dossier");
+        assert_eq!(app.selected_rule, 2, "la règle déplacée reste sélectionnée");
+    }
+
+    #[test]
+    fn reorder_onglets_ignore_un_autre_dossier() {
+        let mut app = blank_app();
+        app.folders = vec![
+            Folder { id: 1, path: "/a".into(), enabled: true, priority: 0 },
+            Folder { id: 2, path: "/b".into(), enabled: true, priority: 1 },
+        ];
+        app.rules = vec![rule_on(10, &[1]), rule_on(11, &[1]), rule_on(20, &[2])];
+        for (r, p) in app.rules.iter_mut().zip([0, 1, 0]) {
+            r.priority = p;
+        }
+        let order = app.rule_order();
+        assert_eq!(app.move_rule_in_order(&order, 0, 2, 2), None, "dépôt sur un onglet d'un autre dossier ignoré");
+        assert_eq!(app.rule_order(), vec![10, 11, 20]);
+        assert_eq!(app.rules.iter().find(|r| r.id == 10).unwrap().priority, 0);
+    }
+
+    #[test]
     fn kpi_columns_switches_at_1200() {
         assert_eq!(kpi_columns(980.0), 2);
         assert_eq!(kpi_columns(1199.9), 2);
@@ -4558,6 +5415,92 @@ mod tests {
         app.undo_batch(&[0, 1]);
         assert!(orig.exists(), "le fichier est revenu à sa place d'origine");
         assert!(app.history.iter().all(|e| e.status == Status::Undone));
+    }
+
+    /// Règle qui déplace les `.png` du dossier suivi vers `destination`.
+    fn regle_deplacement(folder_id: u64, destination: &std::path::Path) -> Rule {
+        let mut regle = Rule {
+            id: 1,
+            folder_ids: vec![folder_id],
+            name: "Images".into(),
+            enabled: true,
+            match_all: true,
+            recursion_depth: 0,
+            priority: 0,
+            conditions: vec![Condition { field: Field::Extension, op: Op::Equals, value: ".png".into() }],
+            actions: Vec::new(),
+        };
+        let mut action = Action::new(ActionKind::Move);
+        action.params.insert("destination".into(), destination.to_string_lossy().into_owned());
+        regle.actions.push(action);
+        regle
+    }
+
+    /// Dossier temporaire avec un `.png`, prêt pour un lot.
+    fn app_avec_un_png(tag: &str) -> (App, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("organizemyfiles-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("photo.png"), b"png").unwrap();
+        let mut app = blank_app();
+        app.folders = vec![Folder { id: 1, path: dir.clone(), enabled: true, priority: 0 }];
+        app.rules = vec![regle_deplacement(1, &dir.join("Images"))];
+        (app, dir)
+    }
+
+    /// Attend la fin du lot de fond, sans jamais dormir sans limite (5 s au maximum).
+    fn attendre_lot(app: &mut App) {
+        let limite = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.lot.as_ref().is_some_and(|l| l.resultat.is_none()) {
+            assert!(std::time::Instant::now() < limite, "le lot de fond n'a pas fini en 5 s");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.recevoir_lot(0.0);
+        }
+    }
+
+    #[test]
+    fn lot_de_fond_rend_les_memes_effets_qu_un_lot_synchrone() {
+        let (mut app, dir) = app_avec_un_png("lot-fond");
+        app.run_batch_async();
+        attendre_lot(&mut app);
+        assert!(!dir.join("photo.png").exists(), "le fichier a quitté le dossier suivi");
+        assert!(dir.join("Images/photo.png").exists(), "le fichier est arrivé à la destination");
+        assert_eq!(app.next_batch, 2, "next_batch avance à la réception du résultat");
+        assert_eq!(app.monthly_used, 1, "le compteur du mois est repris du fil de fond");
+        assert_eq!(app.history.len(), 1, "l'historique contient la ligne du fichier");
+        assert_eq!(app.history[0].status, Status::Applied);
+        assert_eq!(app.history[0].batch_id, 1, "même identifiant de lot que celui réservé au départ");
+        assert_eq!(app.last_run, Some((1, 1, 1)));
+        let lot = app.lot.as_ref().expect("le résultat reste affiché deux secondes");
+        assert!(lot.avancements >= 1, "au moins un message d'avancement avant le message final");
+        assert_eq!(lot.resultat.as_ref().unwrap().1, "1 fichier rangé", "libellé de résultat du bouton");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn un_seul_lot_a_la_fois() {
+        let (mut app, dir) = app_avec_un_png("lot-unique");
+        app.run_batch_async();
+        app.run_batch_async(); // ignoré : un lot est déjà en cours
+        attendre_lot(&mut app);
+        assert_eq!(app.next_batch, 2, "un seul lot compté");
+        assert_eq!(app.history.len(), 1, "une seule entrée d'historique : le deuxième clic est ignoré");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn animations_reduites_coupent_tout_mouvement() {
+        assert_eq!(bouton_mouvement(true, false, 0.0, false).mouvement(), 0.0, "au repos, aucun mouvement");
+        assert!(bouton_mouvement(true, false, 1.0, true).mouvement() > 0.0, "survol et appui bougent quand les animations sont actives");
+        for (anime, veille) in [(false, false), (false, true), (true, true)] {
+            let m = bouton_mouvement(anime, veille, 1.0, true);
+            assert_eq!(m.mouvement(), 0.0, "aucun mouvement (animations actives : {anime}, veille : {veille})");
+            assert_eq!((m.echelle, m.enfonce, m.halo), (1.0, 0.0, 0.0));
+        }
+        // L'anneau saute directement à la part du lot, sans lissage.
+        assert_eq!(part_anneau(3, 4), 0.75);
+        assert_eq!(part_anneau(0, 0), 0.0);
+        assert_eq!(part_anneau(5, 4), 1.0);
     }
 }
 
