@@ -145,6 +145,13 @@ plutil -extract CFBundleShortVersionString raw /Applications/OrganizeMyFiles.app
 - **Durée** : environ 2 minutes (téléchargement compris). **Responsable** : Andy.
 - **Dernier essai** : 2026-11-23, Mac Studio, 0.2.1 → 0.2.0 (voir `docs/RECETTE.md`, section 3 undecies).
 
+## Compatibilité
+
+L'ordre des règles est stocké dans le champ `priority`, déjà présent dans `state.json` : aucun nouveau champ,
+aucun changement de format, et le fichier d'état reste au même `schema_version` (1). Un fichier d'état de la
+version 0.3.1 (sans ordre explicite) s'ouvre sans risque et conserve l'ordre d'apparition des règles. Une fois
+qu'une version plus récente a écrit le fichier d'état, ne pas revenir en arrière vers la 0.3.0 ou la 0.3.1.
+
 ## Fabrication du `.dmg`
 
 `scripts/emballer-mac.sh` fabrique un installateur illustré avec `dmgbuild` (version épinglée, installé la première

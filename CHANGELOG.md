@@ -7,6 +7,17 @@ décrite dans `docs/VERSIONNEMENT.md`.
 
 ## [Non publié]
 
+### Ajouté
+
+- Priorité des règles : l'ordre des règles est propre à chaque dossier surveillé et se réorganise à la souris
+  (glisser-déposer) et au clavier (flèches haut/bas) ; la première règle qui correspond à un fichier range ce
+  fichier.
+- Écran d'aperçu : gros bouton « Organiser maintenant » dans la carte d'aperçu, à côté de l'anneau du dernier lot,
+  avec un faisceau lumineux qui tourne autour ; un clic lance le rangement de tous les fichiers en attente en tâche
+  de fond, avec l'avancement affiché sur le bouton.
+- Barre latérale : logo aligné sur les icônes du menu, mot « MENU » rétabli ; le bouton « Organiser » redondant de la
+  barre du haut est retiré (le menu macOS et ⌘R restent).
+
 ## [0.3.1] - 2026-11-23
 
 ### Corrigé
