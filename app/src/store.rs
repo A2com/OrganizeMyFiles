@@ -136,7 +136,9 @@ fn parse_state(text: &str) -> Result<State, String> {
         return Err(format!("version {version} plus récente que celle de l'appli ({SCHEMA_VERSION})"));
     }
     let value = migrate(value, version)?;
-    serde_json::from_value::<State>(value).map_err(|e| format!("contenu inattendu ({e})"))
+    let mut state = serde_json::from_value::<State>(value).map_err(|e| format!("contenu inattendu ({e})"))?;
+    crate::engine::normalize_rule_priorities(&mut state.rules);
+    Ok(state)
 }
 
 /// Amène un état de la version `from` jusqu'à `SCHEMA_VERSION`, une étape par version.
@@ -277,6 +279,84 @@ mod tests {
             last_run: Some((12, 18, 30)),
             last_run_dry: false,
         }
+    }
+
+    fn png_rule(id: u64, folder_ids: Vec<u64>, priority: i64) -> Rule {
+        let mut action = Action::new(ActionKind::Move);
+        action.params.insert("destination".into(), "~/Tri".into());
+        Rule {
+            id,
+            folder_ids,
+            name: format!("règle {id}"),
+            enabled: true,
+            match_all: true,
+            recursion_depth: 0,
+            priority,
+            conditions: vec![Condition { field: Field::Extension, op: Op::Equals, value: ".png".into() }],
+            actions: vec![action],
+        }
+    }
+
+    #[test]
+    fn ordre_persiste() {
+        let dir = temp_dir("ordre-persiste");
+        let path = dir.join("state.json");
+        let mut state = sample_state();
+        state.folders = vec![
+            Folder { id: 1, path: PathBuf::from("/tmp/Un"), enabled: true, priority: 0 },
+            Folder { id: 2, path: PathBuf::from("/tmp/Deux"), enabled: true, priority: 1 },
+        ];
+        // Ordres différents : le dossier 1 suit les identifiants croissants, le dossier 2 décroissants.
+        state.rules = vec![png_rule(1, vec![1], 0), png_rule(2, vec![1], 0), png_rule(4, vec![2], 0), png_rule(3, vec![2], 0)];
+        save(&path, &to_json(&state)).unwrap();
+
+        let priorities = |s: &State| s.rules.iter().map(|r| (r.id, r.priority)).collect::<Vec<_>>();
+        let first = match load(&path) {
+            Loaded::Restored(s) => s,
+            _ => panic!("l'état aurait dû être restauré"),
+        };
+        assert_eq!(priorities(&first), vec![(1, 0), (2, 1), (4, 0), (3, 1)], "l'ordre est propre à chaque dossier");
+
+        save(&path, &to_json(&first)).unwrap();
+        match load(&path) {
+            Loaded::Restored(second) => assert_eq!(priorities(&second), priorities(&first), "l'ordre relu est identique"),
+            _ => panic!("l'état aurait dû être restauré"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn etat_ancien() {
+        let dir = temp_dir("etat-ancien");
+        let path = dir.join("state.json");
+        // Fichier 0.3.1 : schema_version 1, toutes les priorités à 0, règles dans l'ordre 9, 2, 5.
+        let json = r#"{
+            "schema_version": 1,
+            "folders": [{"id": 1, "path": "/tmp/Téléchargements", "enabled": true, "priority": 0}],
+            "rules": [
+                {"id": 9, "folder_ids": [1], "name": "neuf", "enabled": true, "match_all": true, "recursion_depth": 0, "priority": 0, "conditions": [{"field": "Extension", "op": "Equals", "value": ".png"}], "actions": [{"kind": "Move", "params": {"destination": "/tmp/tri"}}]},
+                {"id": 2, "folder_ids": [1], "name": "deux", "enabled": true, "match_all": true, "recursion_depth": 0, "priority": 0, "conditions": [{"field": "Extension", "op": "Equals", "value": ".png"}], "actions": [{"kind": "Move", "params": {"destination": "/tmp/tri"}}]},
+                {"id": 5, "folder_ids": [1], "name": "cinq", "enabled": true, "match_all": true, "recursion_depth": 0, "priority": 0, "conditions": [{"field": "Extension", "op": "Equals", "value": ".png"}], "actions": [{"kind": "Move", "params": {"destination": "/tmp/tri"}}]}
+            ],
+            "history": [],
+            "settings": {"accent": 1, "menu_bar": false, "notify": true, "animate_bg": true, "retention_days": 30, "app_enabled": true},
+            "next_id": 10,
+            "next_batch": 1,
+            "monthly_used": 0,
+            "last_run": null,
+            "last_run_dry": false
+        }"#;
+        fs::write(&path, json).unwrap();
+        match load(&path) {
+            Loaded::Restored(state) => {
+                assert_eq!(state.schema_version, SCHEMA_VERSION, "la version ne change pas");
+                assert_eq!(state.rules.len(), 3, "aucune règle perdue");
+                assert_eq!(state.rules.iter().map(|r| r.id).collect::<Vec<_>>(), vec![9, 2, 5], "l'ordre d'apparition est gardé");
+                assert_eq!(state.rules.iter().map(|r| r.priority).collect::<Vec<_>>(), vec![0, 1, 2], "les priorités sont renumérotées");
+            }
+            _ => panic!("un état 0.3.1 doit s'ouvrir"),
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

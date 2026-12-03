@@ -451,6 +451,45 @@ pub fn home_cards(rules: &[Rule], order: &[u64], folders: &[Folder]) -> Vec<Home
         .collect()
 }
 
+/// Dossier de regroupement d'une règle : son premier dossier suivi (même convention que `rule_order`).
+fn folder_of(rules: &[Rule], id: u64) -> Option<u64> {
+    rules.iter().find(|r| r.id == id).and_then(|r| r.folder_ids.first().copied())
+}
+
+/// Déplace une carte de l'accueil : `from` va à la frontière `insert`, tous deux indices de `order`.
+/// Un dépôt sur une règle d'un autre dossier est ignoré. Réécrit `priority` 0, 1, 2… des règles du seul
+/// dossier concerné, dans le nouvel ordre. Renvoie vrai si les priorités ont changé.
+pub fn apply_card_move(rules: &mut [Rule], order: &[u64], from: usize, insert: usize) -> bool {
+    let Some(moved) = order.get(from).copied() else {
+        return false;
+    };
+    let Some(folder) = folder_of(rules, moved) else {
+        return false;
+    };
+    let mut new_order = order.to_vec();
+    super::reorder(&mut new_order, from, insert);
+    if new_order == order {
+        return false;
+    }
+    // Le déplacement ne doit pas traverser une carte d'un autre dossier : on reste dans le bloc du dossier.
+    let at = new_order.iter().position(|id| *id == moved).unwrap_or(from);
+    let (lo, hi) = (from.min(at), from.max(at));
+    if order[lo..=hi].iter().any(|id| *id != moved && folder_of(rules, *id) != Some(folder)) {
+        return false;
+    }
+    let ids: Vec<u64> = new_order.into_iter().filter(|id| folder_of(rules, *id) == Some(folder)).collect();
+    let mut changed = false;
+    for (pos, id) in ids.iter().enumerate() {
+        if let Some(rule) = rules.iter_mut().find(|r| r.id == *id) {
+            if rule.priority != pos as i64 {
+                rule.priority = pos as i64;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 // ------------------------------------------------------------------ affichage
 
 const STEP_NAMES: [&str; 3] = ["Dossiers", "Conditions", "Action"];
@@ -648,14 +687,27 @@ impl App {
         });
         let order = self.rule_order();
         let cards = home_cards(&self.rules, &order, &self.folders);
+        let groups: Vec<Option<u64>> = cards.iter().map(|c| folder_of(&self.rules, c.rule_id)).collect();
         let mut open: Option<u64> = None;
+        let mut dropped: Option<(usize, usize)> = None;
+        let mut shifted: Option<(usize, isize)> = None;
         if !cards.is_empty() {
             ui.add_space(18.0);
             ui.label(caps("VOS RÈGLES"));
             ui.add_space(6.0);
-            for card in &cards {
-                if rule_home_card(ui, card, dur).clicked() {
+            for (i, card) in cards.iter().enumerate() {
+                let can_up = groups[i].is_some() && i > 0 && groups[i - 1] == groups[i];
+                let can_down = groups[i].is_some() && i + 1 < cards.len() && groups[i + 1] == groups[i];
+                let (rect, clicked, shift) = home_card_row(ui, card, i, can_up, can_down, dur);
+                if clicked {
                     open = Some(card.rule_id);
+                }
+                if let Some(d) = shift {
+                    shifted = Some((i, d));
+                }
+                let zone = ui.interact(rect, egui::Id::new(("home-drop", card.rule_id)), egui::Sense::hover());
+                if let Some(m) = super::drop_target(ui, &zone, 3, i) {
+                    dropped = Some(m);
                 }
                 ui.add_space(8.0);
             }
@@ -663,8 +715,21 @@ impl App {
         if add {
             self.new_rule();
         }
+        // Déplacement : glisser-déposer ou flèches. La règle ouverte reste sélectionnée.
+        let moved = match (dropped, shifted) {
+            (Some((from, insert)), _) => apply_card_move(&mut self.rules, &order, from, insert),
+            (None, Some((i, dir))) => {
+                let insert = if dir < 0 { i.saturating_sub(1) } else { i + 2 };
+                apply_card_move(&mut self.rules, &order, i, insert)
+            }
+            (None, None) => false,
+        };
+        if moved {
+            let keep = order.get(self.selected_rule).copied();
+            self.selected_rule = keep.and_then(|id| self.rule_order().iter().position(|r| *r == id)).unwrap_or(0);
+        }
         if let Some(rid) = open {
-            self.selected_rule = order.iter().position(|id| *id == rid).unwrap_or(0);
+            self.selected_rule = self.rule_order().iter().position(|id| *id == rid).unwrap_or(0);
             self.simple_step = 1;
             self.simple_view = SimpleView::Wizard;
         }
@@ -1186,9 +1251,55 @@ fn sentence_job(parts: Vec<(String, bool)>, size: f32, width: f32, halign: Align
     job
 }
 
+/// Ligne d'une règle sur l'accueil : poignée de glisser, carte cliquable, flèches de priorité.
+/// Renvoie le rectangle de la ligne, le clic d'ouverture et le sens demandé par une flèche (-1 haut, +1 bas).
+fn home_card_row(ui: &mut egui::Ui, card: &HomeCard, idx: usize, can_up: bool, can_down: bool, dur: f32) -> (Rect, bool, Option<isize>) {
+    let mut open = false;
+    let mut shift = None;
+    let out = ui.horizontal(|ui| {
+        ui.dnd_drag_source(egui::Id::new(("home-drag", card.rule_id)), super::DragRow { list: 3, idx }, |ui| {
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(16.0, HOME_CARD_H), egui::Sense::hover());
+            draw_icon(&ui.painter().clone(), r.center(), Icon::Grip, text_dim(), 16.0);
+            resp.on_hover_text("Glisser pour changer l'ordre");
+        });
+        ui.add_space(6.0);
+        let width = (ui.available_width() - 62.0).max(140.0);
+        if rule_home_card(ui, card, width, dur).clicked() {
+            open = true;
+        }
+        ui.add_space(4.0);
+        ui.vertical(|ui| {
+            if arrow_button(ui, '↑', "Monter cette règle", can_up) {
+                shift = Some(-1);
+            }
+            ui.add_space(6.0);
+            if arrow_button(ui, '↓', "Descendre cette règle", can_down) {
+                shift = Some(1);
+            }
+        });
+    });
+    (out.response.rect, open, shift)
+}
+
+/// Petite flèche cliquable ; grisée et inerte quand le déplacement n'a pas de sens.
+fn arrow_button(ui: &mut egui::Ui, glyph: char, tip: &str, enabled: bool) -> bool {
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), sense);
+    let font = egui::FontId::proportional(15.0);
+    if !enabled {
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, font, with_alpha(text_dim(), 70));
+        return false;
+    }
+    let hovered = resp.hovered();
+    ui.painter().rect_filled(rect, Rounding::same(8.0), glass(if hovered { 30 } else { 14 }));
+    let color = if hovered { text_primary() } else { text_dim() };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, font, color);
+    resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
 /// Carte d'une règle sur l'écran d'accueil : icône de son action, nom, phrase d'une ligne, état. Un clic l'ouvre.
-fn rule_home_card(ui: &mut egui::Ui, card: &HomeCard, dur: f32) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), HOME_CARD_H), egui::Sense::click());
+fn rule_home_card(ui: &mut egui::Ui, card: &HomeCard, width: f32, dur: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, HOME_CARD_H), egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{}. {}", card.name, card.sentence)));
     let ctx = ui.ctx().clone();
     let hover = ctx.animate_bool_with_time(resp.id.with("hover"), resp.hovered(), dur);
@@ -1521,5 +1632,48 @@ mod tests {
         assert_eq!(span_fr("2 weeks"), "2 semaines");
         assert_eq!(span_fr("3 months"), "3 mois");
         assert_eq!(span_fr("1 year"), "1 an");
+    }
+
+    /// Règle minimale d'un dossier donné, avec un rang de priorité imposé.
+    fn ranked_rule(id: u64, folder_id: u64, priority: i64) -> Rule {
+        let mut r = rule(vec![], vec![]);
+        (r.id, r.folder_ids, r.priority) = (id, vec![folder_id], priority);
+        r
+    }
+
+    #[test]
+    fn reorder_cartes_met_la_troisieme_en_tete_du_dossier() {
+        let mut rules = vec![ranked_rule(1, 7, 0), ranked_rule(2, 7, 1), ranked_rule(3, 7, 2)];
+        let order = vec![1, 2, 3];
+        assert!(apply_card_move(&mut rules, &order, 2, 0), "la 3e carte glissée en tête change les priorités");
+        let mut pairs: Vec<(i64, u64)> = rules.iter().map(|r| (r.priority, r.id)).collect();
+        pairs.sort();
+        assert_eq!(pairs, vec![(0, 3), (1, 1), (2, 2)], "0, 1, 2 dans le nouvel ordre");
+    }
+
+    #[test]
+    fn reorder_autre_dossier_ne_fait_rien() {
+        let mut rules = vec![ranked_rule(1, 7, 0), ranked_rule(2, 8, 0), ranked_rule(3, 7, 1)];
+        let order = vec![1, 2, 3];
+        assert!(!apply_card_move(&mut rules, &order, 0, 2), "déposer sur le bloc du dossier 8 est ignoré");
+        assert_eq!(rules.iter().map(|r| r.priority).collect::<Vec<_>>(), vec![0, 0, 1], "aucune priorité ne bouge");
+    }
+
+    #[test]
+    fn reorder_cartes_descendre_dans_son_dossier_touche_le_voisin() {
+        let mut rules = vec![ranked_rule(1, 7, 0), ranked_rule(2, 7, 1), ranked_rule(3, 8, 0)];
+        let order = vec![1, 2, 3];
+        assert!(apply_card_move(&mut rules, &order, 0, 2), "la 1re passe après la 2e");
+        assert_eq!((rules[0].priority, rules[1].priority), (1, 0));
+        assert_eq!(rules[2].priority, 0, "l'autre dossier n'est pas renuméroté");
+    }
+
+    #[test]
+    fn reorder_cartes_sans_deplacement_ne_change_rien() {
+        let mut rules = vec![ranked_rule(1, 7, 0), ranked_rule(2, 7, 1)];
+        let order = vec![1, 2];
+        assert!(!apply_card_move(&mut rules, &order, 0, 1), "déposer sur soi-même ne fait rien");
+        assert!(!apply_card_move(&mut rules, &order, 9, 0), "indice inconnu : ignoré");
+        assert_eq!(rules.iter().map(|r| r.priority).collect::<Vec<_>>(), vec![0, 1]);
     }
 }

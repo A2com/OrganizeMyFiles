@@ -165,6 +165,87 @@ fn draw_rules(app: &mut App, ctx: &egui::Context) {
     });
 }
 
+/// Cherche un texte dans une forme, y compris dans les groupes de formes.
+fn forme_contient(shape: &egui::Shape, motif: &str) -> bool {
+    match shape {
+        egui::Shape::Text(t) => t.galley.text().contains(motif),
+        egui::Shape::Vec(v) => v.iter().any(|s| forme_contient(s, motif)),
+        _ => false,
+    }
+}
+
+/// Ordonnées des textes `motif` d'une forme, y compris dans les groupes de formes.
+fn positions_texte(shape: &egui::Shape, motif: &str, ys: &mut Vec<f32>) {
+    match shape {
+        egui::Shape::Text(t) if t.galley.text().contains(motif) => ys.push(t.pos.y),
+        egui::Shape::Vec(v) => v.iter().for_each(|s| positions_texte(s, motif, ys)),
+        _ => {}
+    }
+}
+
+/// Dessine l'Aperçu entier (barre latérale + contenu) sans fenêtre, aux deux tailles de la
+/// fenêtre : rien ne panique, le bouton « Organiser maintenant » est peint dans la carte, à droite
+/// de l'anneau « Dernier lot », et dessiner ne touche ni l'historique ni les fichiers.
+#[test]
+fn apercu_bouton_se_dessine() {
+    let (watched, dest) = (temp_dir("draw-in"), temp_dir("draw-out"));
+    let mut app = blank_app();
+    add_png_rule(&mut app, &watched, &dest);
+    std::fs::write(watched.join("photo.png"), b"png").unwrap();
+    app.run_batch(false);
+    assert_eq!(app.history.len(), 1);
+    assert_eq!(app.history[0].status, Status::Applied);
+
+    let ctx = egui::Context::default();
+    load_fonts(&ctx);
+    apply_theme(&ctx);
+
+    for taille in [egui::vec2(1180.0, 780.0), egui::vec2(980.0, 640.0)] {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, taille);
+        let raw = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        fn dessiner_apercu(app: &mut App, ctx: &egui::Context) {
+            egui::TopBottomPanel::top("topbar").exact_height(TOPBAR_H).show(ctx, |ui| app.top_bar(ui));
+            egui::SidePanel::left("sidebar").exact_width(SIDEBAR_W).show(ctx, |ui| app.sidebar(ui));
+            egui::CentralPanel::default().show(ctx, |ui| app.dashboard(ui));
+        }
+        // Deux images : les textures et les animations se posent à la deuxième.
+        let _ = ctx.run(raw(), |ctx| dessiner_apercu(&mut app, ctx));
+        let sortie = ctx.run(raw(), |ctx| dessiner_apercu(&mut app, ctx));
+        // Le bouton « Organiser » n'est peint que dans la carte, plus dans la barre du haut.
+        let mut organise = Vec::new();
+        for s in &sortie.shapes {
+            positions_texte(&s.shape, "Organiser", &mut organise);
+        }
+        assert!(!organise.is_empty(), "le bouton « Organiser » est peint dans la carte à {taille:?}");
+        assert!(
+            organise.iter().all(|y| *y > TOPBAR_H + MENU_BAND_H),
+            "aucun « Organiser » dans la barre du haut à {taille:?} : {organise:?}"
+        );
+        // Le titre « MENU » est revenu au-dessus de « Aperçu ».
+        assert!(
+            sortie.shapes.iter().any(|s| forme_contient(&s.shape, "MENU")),
+            "le titre « MENU » est peint dans la barre latérale à {taille:?}"
+        );
+
+        // Géométrie : le bouton et l'anneau sont dans la carte, disjoints, bouton à droite.
+        let hero = egui::Rect::from_min_size(
+            egui::Pos2::new(screen.left() + SIDEBAR_W, screen.top() + TOPBAR_H),
+            egui::vec2(taille.x - SIDEBAR_W, 214.0),
+        );
+        let bouton = bouton_carte_rect(hero);
+        let anneau = anneau_carte_centre(hero, true);
+        assert!(hero.contains_rect(bouton), "le bouton est dans la carte à {taille:?}");
+        assert!(bouton.left() > anneau.x + 55.0, "le bouton est à droite de l'anneau à {taille:?}");
+        assert!(bouton.left() - (anneau.x + 55.0) >= 31.5, "l'écart anneau → bouton reste vide à {taille:?}");
+        assert!(bouton.bottom() <= hero.bottom(), "le bouton ne déborde pas de la carte à {taille:?}");
+    }
+
+    // Dessiner n'a rien déplacé ni ajouté à l'historique.
+    assert_eq!(app.history.len(), 1, "aucune entrée ajoutée par le dessin");
+    assert_eq!(app.history[0].status, Status::Applied);
+    assert!(dest.join("photo.png").exists());
+}
+
 #[test]
 fn rules_mode_is_remembered_across_restarts() {
     let mut app = blank_app();
