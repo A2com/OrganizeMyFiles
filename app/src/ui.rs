@@ -2303,8 +2303,35 @@ fn caps(text: &str) -> RichText {
     RichText::new(text).size(13.0).family(semibold()).color(text_label())
 }
 
+/// Onglet de règle prêt à être réparti en lignes.
+struct RuleTabItem {
+    index: usize,
+    id: u64,
+    label: String,
+    active: bool,
+}
+
+/// Police et largeur réservée à la pastille de l'onglet actif.
+fn rule_tab_font(active: bool) -> egui::FontId {
+    egui::FontId::new(14.5, if active { semibold() } else { egui::FontFamily::Proportional })
+}
+
+fn rule_tab_lead(active: bool) -> f32 {
+    if active {
+        30.0
+    } else {
+        16.0
+    }
+}
+
+/// Largeur d'un onglet de règle, sans la poignée ni l'espace qui le précède.
+/// Sert à répartir les onglets en lignes à la main.
+fn rule_tab_width(ui: &egui::Ui, label: &str, active: bool) -> f32 {
+    ui.painter().layout_no_wrap(label.to_string(), rule_tab_font(active), Color32::WHITE).size().x + rule_tab_lead(active) + 16.0
+}
+
 fn rule_tab(ui: &mut egui::Ui, label: &str, active: bool, enabled: bool, accent: Color32) -> egui::Response {
-    let font = egui::FontId::new(14.5, if active { semibold() } else { egui::FontFamily::Proportional });
+    let font = rule_tab_font(active);
     let fg = if active {
         Color32::WHITE
     } else if enabled {
@@ -2313,7 +2340,7 @@ fn rule_tab(ui: &mut egui::Ui, label: &str, active: bool, enabled: bool, accent:
         text_label()
     };
     let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), fg);
-    let lead = if active { 30.0 } else { 16.0 };
+    let lead = rule_tab_lead(active);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + lead + 16.0, 34.0), egui::Sense::click());
     let fill = glass(if active {
         30
@@ -4332,43 +4359,73 @@ impl App {
             }
         } else {
             // Rangée déplaçable : poignée + dépôt horizontal, flèches pour la règle sélectionnée.
-            ui.horizontal_wrapped(|ui| {
-                for (i, rid) in order.iter().enumerate() {
-                    let Some(r) = self.rules.iter().find(|r| r.id == *rid) else { continue };
-                    let filtered = !q.is_empty() && i != sel && !self.rule_matches(r, &q);
-                    if filtered {
-                        continue;
-                    }
-                    let name: String = r.name.chars().take(32).collect();
-                    let enabled = r.enabled;
-                    ui.horizontal(|ui| {
-                        ui.dnd_drag_source(egui::Id::new(("tab-drag", rid)), DragRow { list: 4, idx: i }, |ui| {
+            // Répartition en lignes mesurée à la main : un `ui.horizontal` imbriqué dans
+            // `horizontal_wrapped` demande toute la largeur restante et ne déclenche donc
+            // jamais le retour à la ligne (même piège que les raccourcis de l'écran Dossiers).
+            let gap = ui.spacing().item_spacing.x;
+            let max_w = ui.available_width();
+            let mut tabs: Vec<RuleTabItem> = Vec::new();
+            for (i, rid) in order.iter().enumerate() {
+                let Some(r) = self.rules.iter().find(|r| r.id == *rid) else { continue };
+                let filtered = !q.is_empty() && i != sel && !self.rule_matches(r, &q);
+                if filtered {
+                    continue;
+                }
+                let name: String = r.name.chars().take(32).collect();
+                let active = i == sel;
+                // Un onglet seul ne dépasse jamais la largeur : le nom est tronqué au besoin.
+                let max_label = (max_w - 12.0 - gap - rule_tab_lead(active) - 16.0).max(40.0);
+                let label = ellipsize(ui.painter(), &format!("Règle {} : {}", i + 1, name), &rule_tab_font(active), max_label);
+                tabs.push(RuleTabItem { index: i, id: *rid, label, active });
+            }
+            let mut lines: Vec<Vec<RuleTabItem>> = Vec::new();
+            let mut current: Vec<RuleTabItem> = Vec::new();
+            let mut used = 0.0_f32;
+            for tab in tabs {
+                let w = 12.0 + gap + rule_tab_width(ui, &tab.label, tab.active);
+                let extra = if current.is_empty() { w } else { w + gap };
+                if !current.is_empty() && used + extra > max_w {
+                    lines.push(std::mem::take(&mut current));
+                    used = 0.0;
+                }
+                used += if current.is_empty() { w } else { w + gap };
+                current.push(tab);
+            }
+            if !current.is_empty() {
+                lines.push(current);
+            }
+            for line in lines {
+                ui.horizontal(|ui| {
+                    for tab in line {
+                        let enabled = self.rules.iter().find(|r| r.id == tab.id).map(|r| r.enabled).unwrap_or(true);
+                        ui.dnd_drag_source(egui::Id::new(("tab-drag", tab.id)), DragRow { list: 4, idx: tab.index }, |ui| {
                             let (grip, _) = ui.allocate_exact_size(Vec2::new(12.0, 26.0), egui::Sense::hover());
                             draw_icon(&ui.painter().clone(), grip.center(), Icon::Grip, text_dim(), 14.0);
                         });
-                        let tab = rule_tab(ui, &format!("Règle {} : {}", i + 1, name), i == sel, enabled, accent);
-                        if tab.clicked() {
-                            self.selected_rule = i;
+                        let resp = rule_tab(ui, &tab.label, tab.index == sel, enabled, accent);
+                        if resp.clicked() {
+                            self.selected_rule = tab.index;
                             self.simple_step = 1;
                         }
-                        let zone = ui.interact(tab.rect, egui::Id::new(("tab-drop", rid)), egui::Sense::hover());
-                        if let Some((from, insert)) = drop_target_h(ui, &zone, 4, i) {
-                            tab_drop = Some((from, insert, i));
+                        let zone = ui.interact(resp.rect, egui::Id::new(("tab-drop", tab.id)), egui::Sense::hover());
+                        if let Some((from, insert)) = drop_target_h(ui, &zone, 4, tab.index) {
+                            tab_drop = Some((from, insert, tab.index));
                         }
-                    });
-                }
-                if let Some((pos, n)) = self.rule_pos_in_folder(&order, order[sel]) {
-                    if n > 1 {
-                        ui.add_space(6.0);
+                    }
+                });
+            }
+            if let Some((pos, n)) = self.rule_pos_in_folder(&order, order[sel]) {
+                if n > 1 {
+                    ui.horizontal(|ui| {
                         if arrow_button(ui, "↑", "Monter la règle", pos > 0) {
                             arrow = Some(-1);
                         }
                         if arrow_button(ui, "↓", "Descendre la règle", pos + 1 < n) {
                             arrow = Some(1);
                         }
-                    }
+                    });
                 }
-            });
+            }
         }
         if let Some((from, insert, hovered)) = tab_drop {
             self.move_rule_in_order(&order, from, hovered, insert);
@@ -4425,7 +4482,28 @@ impl App {
                 }
                 ui.add_space(14.0);
                 // Fenêtre étroite : la réglette passe sur sa propre ligne au lieu de sortir de la carte.
-                if ui.available_width() < 700.0 {
+                // La largeur nécessaire est mesurée (sélecteur + écart + réglette), pas devinée.
+                let match_w = {
+                    let font = egui::FontId::new(14.0, semibold());
+                    let widths: Vec<f32> = ["TOUTES les conditions", "AU MOINS UNE condition"]
+                        .iter()
+                        .map(|l| ui.painter().layout_no_wrap(l.to_string(), font.clone(), Color32::WHITE).size().x + 28.0)
+                        .collect();
+                    segmented_width(&widths)
+                };
+                let rec_w = {
+                    let gap = ui.spacing().item_spacing.x;
+                    let label_w =
+                        ui.painter().layout_no_wrap("RÉCURSION".to_string(), egui::FontId::new(13.0, semibold()), Color32::WHITE).size().x;
+                    let chip_w = ui
+                        .painter()
+                        .layout_no_wrap(self.rules[idx].recursion_depth.to_string(), egui::FontId::new(14.0, semibold()), Color32::WHITE)
+                        .size()
+                        .x
+                        + 18.0;
+                    label_w + gap + 170.0 + gap + chip_w
+                };
+                if ui.available_width() < match_w + 20.0 + rec_w {
                     rule_match_selector(ui, &mut self.rules[idx], rid);
                     ui.add_space(8.0);
                     ui.horizontal(|ui| recursion_control(ui, &mut self.rules[idx], accent));
