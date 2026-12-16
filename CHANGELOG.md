@@ -7,6 +7,13 @@ décrite dans `docs/VERSIONNEMENT.md`.
 
 ## [Non publié]
 
+## [0.4.1] - 2026-12-16
+
+### Corrigé
+
+- Écran Règles : en mode Avancé, les onglets passent à la ligne et la carte, la ligne de condition et
+  RÉCURSION ne dépassent plus de la fenêtre, même à 980 px de large. (#70)
+
 ## [0.4.0] - 2026-12-03
 
 ### Ajouté
