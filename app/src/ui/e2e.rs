@@ -246,6 +246,104 @@ fn apercu_bouton_se_dessine() {
     assert!(dest.join("photo.png").exists());
 }
 
+/// Rectangles des textes contenant `motif`, y compris dans les groupes de formes.
+fn rectangles_texte(shape: &egui::Shape, motif: &str, out: &mut Vec<egui::Rect>) {
+    match shape {
+        egui::Shape::Text(t) if t.galley.text().contains(motif) => {
+            out.push(egui::Rect::from_min_size(t.pos, t.galley.size()));
+        }
+        egui::Shape::Vec(v) => v.iter().for_each(|s| rectangles_texte(s, motif, out)),
+        _ => {}
+    }
+}
+
+/// Rectangles des onglets de règles peints (« Règle N : nom »), pas du nom dans l'éditeur.
+fn rectangles_onglet(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+    match shape {
+        egui::Shape::Text(t) if t.galley.text().starts_with("Règle ") && t.galley.text().contains(" : ") => {
+            out.push(egui::Rect::from_min_size(t.pos, t.galley.size()));
+        }
+        egui::Shape::Vec(v) => v.iter().for_each(|s| rectangles_onglet(s, out)),
+        _ => {}
+    }
+}
+
+/// Dessine la page telle que `update` la compose (barre du haut, barre latérale, défilement, Règles).
+fn dessiner_page(app: &mut App, ctx: &egui::Context, taille: egui::Vec2) -> egui::FullOutput {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, taille);
+    let raw = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+    fn dessiner(app: &mut App, ctx: &egui::Context) {
+        egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+            egui::TopBottomPanel::top("topbar").exact_height(TOPBAR_H).show_inside(ui, |ui| app.top_bar(ui));
+            egui::SidePanel::left("sidebar").resizable(false).exact_width(SIDEBAR_W).show_inside(ui, |ui| app.sidebar(ui));
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                egui::Frame::none().inner_margin(egui::Margin::symmetric(28.0, 0.0)).show(ui, |ui| {
+                    ui.add_space(MENU_BAND_H);
+                    app.rules_ui(ui);
+                });
+            });
+        });
+    }
+    // Deux images : les textures, les largeurs animées et les barres de défilement se posent à la deuxième.
+    let _ = ctx.run(raw(), |ctx| dessiner(app, ctx));
+    ctx.run(raw(), |ctx| dessiner(app, ctx))
+}
+
+/// Les onglets de règles passent à la ligne et rien ne sort de la fenêtre, aux deux tailles.
+#[test]
+fn les_regles_avancees_tiennent_dans_la_fenetre() {
+    let dir = temp_dir("rules-wrap");
+    let mut app = blank_app();
+    app.add_folders(vec![dir.clone()]);
+    let folder_id = app.folders[0].id;
+    app.rules_mode = RulesMode::Advanced;
+    for i in 0..12 {
+        app.new_rule_in(folder_id);
+        let rule = app.rules.last_mut().expect("la règle a été créée");
+        rule.name = format!("Règle de test {i} au nom assez long");
+        rule.conditions = vec![Condition { field: Field::Extension, op: Op::Equals, value: "png".into() }];
+    }
+    app.tab = Tab::Rules;
+    app.selected_rule = 0;
+
+    let ctx = egui::Context::default();
+    load_fonts(&ctx);
+    apply_theme(&ctx);
+
+    for taille in [egui::vec2(1180.0, 780.0), egui::vec2(980.0, 640.0)] {
+        let sortie = dessiner_page(&mut app, &ctx, taille);
+
+        let mut onglets = Vec::new();
+        let mut textes = Vec::new();
+        for s in &sortie.shapes {
+            rectangles_onglet(&s.shape, &mut onglets);
+            rectangles_texte(&s.shape, "", &mut textes);
+        }
+        assert_eq!(onglets.len(), 12, "les 12 onglets sont dessinés à {taille:?}");
+        let limite = taille.x - 16.0;
+        assert!(
+            onglets.iter().all(|r| r.right() <= limite),
+            "un onglet sort de la fenêtre à {taille:?} : {:?}",
+            onglets.iter().map(|r| r.right()).filter(|x| *x > limite).collect::<Vec<_>>()
+        );
+        assert!(
+            textes.iter().all(|r| r.right() <= limite),
+            "un texte sort de la fenêtre à {taille:?} : {:?}",
+            textes.iter().filter(|r| r.right() > limite).map(|r| (r.right(), r.top())).collect::<Vec<_>>()
+        );
+        if taille.x <= 980.0 {
+            let mut lignes: Vec<i32> = onglets.iter().map(|r| r.top() as i32).collect();
+            lignes.sort_unstable();
+            lignes.dedup();
+            assert!(lignes.len() >= 2, "les onglets devraient passer à la ligne à {taille:?}");
+        }
+    }
+
+    // Dessiner n'a rien modifié.
+    assert_eq!(app.rules.len(), 12);
+    assert_eq!(app.selected_rule, 0);
+}
+
 #[test]
 fn rules_mode_is_remembered_across_restarts() {
     let mut app = blank_app();
